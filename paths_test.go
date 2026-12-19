@@ -413,25 +413,7 @@ func buildDeepCatalogImage(tb testing.TB) []byte {
 		},
 	)
 
-	nodes, _ := packCatalogTree(tb, entries, nodeSize, recordsPerLeaf)
-
-	const (
-		blockSize         = uint32(4096)
-		catalogStartBlock = uint32(2)
-	)
-	treeBytes := len(nodes) * int(nodeSize)
-	catalogBlocks := uint32((treeBytes + int(blockSize) - 1) / int(blockSize))
-
-	img := make([]byte, int(catalogStartBlock+catalogBlocks)*int(blockSize))
-	writeCatalogVolumeHeader(img, blockSize, uint64(catalogBlocks)*uint64(blockSize), catalogBlocks,
-		[]ExtentDescriptor{{StartBlock: catalogStartBlock, BlockCount: catalogBlocks}})
-
-	base := int(catalogStartBlock * blockSize)
-	for i, node := range nodes {
-		off := base + i*int(nodeSize)
-		copy(img[off:off+int(nodeSize)], node)
-	}
-	return img
+	return layoutCatalogImage(packCatalogTree(tb, entries, nodeSize, recordsPerLeaf))
 }
 
 // TestWalkPathsResolvesNestedDirectories exercises multi-level path assembly,
@@ -571,24 +553,7 @@ func buildMovedDirImage(tb testing.TB, breakOuter bool) []byte {
 		{buildCatalogKey(movedFileCNID, ""), buildThreadRecord(catalogRecordFileThread, movedInnerCNID, movedFileName)},
 	}
 
-	nodes, _ := packCatalogTree(tb, entries, nodeSize, recordsPerLeaf)
-
-	const (
-		blockSize         = uint32(4096)
-		catalogStartBlock = uint32(2)
-	)
-	treeBytes := len(nodes) * int(nodeSize)
-	catalogBlocks := uint32((treeBytes + int(blockSize) - 1) / int(blockSize))
-
-	img := make([]byte, int(catalogStartBlock+catalogBlocks)*int(blockSize))
-	writeCatalogVolumeHeader(img, blockSize, uint64(catalogBlocks)*uint64(blockSize), catalogBlocks,
-		[]ExtentDescriptor{{StartBlock: catalogStartBlock, BlockCount: catalogBlocks}})
-
-	base := int(catalogStartBlock * blockSize)
-	for i, node := range nodes {
-		off := base + i*int(nodeSize)
-		copy(img[off:off+int(nodeSize)], node)
-	}
+	img := layoutCatalogImage(packCatalogTree(tb, entries, nodeSize, recordsPerLeaf))
 
 	if breakOuter {
 		corrupt := func(key []byte, what string) {

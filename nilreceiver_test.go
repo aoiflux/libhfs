@@ -47,6 +47,7 @@ func TestNilReceiverNeverPanics(t *testing.T) {
 		{"*Volume", reflect.ValueOf((*Volume)(nil))},
 		{"*File", reflect.ValueOf((*File)(nil))},
 		{"*ParseError", reflect.ValueOf((*ParseError)(nil))},
+		{"*SkipError", reflect.ValueOf((*SkipError)(nil))},
 	}
 
 	errType := reflect.TypeFor[error]()

@@ -208,6 +208,8 @@ Volume-level:
 - `(*Volume).PathForCNID(cnid uint32) (string, error)`
 - `(*Volume).WalkPaths(cb func(path string, rec CatalogRecord) error) error`
 - `(*Volume).WalkPathsContext(ctx context.Context, cb func(path string, rec CatalogRecord) error) error`
+- `(*Volume).WalkPathsWithOptions(ctx context.Context, opts WalkOptions, cb func(path string, rec CatalogRecord) error) error`
+- `(*Volume).WalkCatalogWithOptions(ctx context.Context, opts WalkOptions, cb func(CatalogRecord) error) error`
 - `(*Volume).PathRecords() ([]PathRecord, error)`
 - `(*Volume).GetTimes(cnid uint32) (CatalogTimes, error)`
 - `(*Volume).GetTimesByPath(path string) (CatalogTimes, error)`
@@ -375,6 +377,84 @@ err := vol.WalkPaths(func(path string, rec CatalogRecord) error {
   damage worth finding, and inventing a path would be a claim the volume does
   not support.
 
+## Walks that report what they skip
+
+`WalkPaths` and `WalkCatalog` step over what they cannot read and still return
+nil. `Anomalies()` then says that something of the kind happened somewhere on
+the volume, and nothing more. That is not enough to trust an inventory: compare
+two checkpoints file by file, and an entry one walk silently missed reads as a
+deletion.
+
+`WalkPathsWithOptions` and `WalkCatalogWithOptions` deliver exactly what the
+older walks deliver on a sound volume. On a damaged one they make every
+omission visible. Strict mode refuses the volume at the first loss:
+
+```go
+err := vol.WalkPathsWithOptions(ctx, libhfs.WalkOptions{StopOnReadError: true},
+	func(path string, rec libhfs.CatalogRecord) error {
+		// every live entry, or none of this matters
+		return nil
+	})
+var skip *libhfs.SkipError
+if errors.As(err, &skip) {
+	fmt.Printf("incomplete: %s at catalog node %d\n", skip.Reason, skip.At.Node)
+}
+```
+
+Lenient mode, the zero value, delivers what it can and reports each omission
+exactly once:
+
+```go
+opts := libhfs.WalkOptions{
+	OnSkip: func(path string, at libhfs.SkipLocation, reason libhfs.SkipReason, err error) error {
+		fmt.Printf("%s: node %d record %d, parents %d..%d %q: %v\n",
+			reason, at.Node, at.Record, at.ParentLow, at.ParentHigh, path, err)
+		return nil // an error here stops the walk and comes back unchanged
+	},
+}
+err := vol.WalkPathsWithOptions(ctx, opts, cb)
+```
+
+| Reason | A loss? | Meaning | In lenient mode |
+| --- | --- | --- | --- |
+| `read-error` | yes | a node could not be read | the node's records are lost; every other leaf is delivered |
+| `bad-node` | yes | a node is unusable: wrong type, outside the tree, or a broken offset table | as `read-error` |
+| `bad-record` | yes | one record slot is unusable: a bad offset or a key that does not parse | the leaf's other records are delivered |
+| `decode-error` | yes | a record's key parsed and its body did not | the leaf's other records are delivered |
+| `unnamed` | yes, paths walk only | a file or folder with no name, so no path | the leaf's other records are delivered |
+| `record-count` | yes | the leaves hold fewer records than the B-tree header counts | reported last, after everything else |
+| `revisit` | no | a link names a node already walked | nothing is lost |
+| `broken-link` | no | the leaf chain disagrees with the index | nothing is lost; the index recovers the rest |
+
+- **What strict promises.** Every live entry in every leaf that the leaf chain
+  or the catalog index reaches, and no fewer records than the B-tree header
+  counts, or a `*SkipError` for the first loss. A strict walk delivers whole
+  leaves: when it stops, every earlier leaf has been delivered and nothing of
+  the faulting one. Index faults are found before anything is delivered, and
+  `record-count` after everything.
+- **`revisit` and `broken-link` never fail a walk**, in either mode, because the
+  walk reads the index first (about one node in a hundred) and recovers every
+  leaf the chain missed. Recovered entries arrive after the chain's, out of key
+  order. To refuse any inconsistent volume, return an error from `OnSkip` for
+  these too.
+- **`SkipLocation` says what a loss can have cost.** `Node` and `Record` locate
+  it. `Name` and `CNID` are set when the key or the record was read.
+  `ParentLow`..`ParentHigh` bracket the parent CNIDs of the entries it can have
+  cost: one CNID for a record whose key parsed, a range for a lost slot or
+  node. Zero is an open bound. Treat the files under a reported range as
+  uncertain, not as deleted.
+- **`OnSkip` is per walk.** Nothing accumulates on the `Volume` while it is set,
+  so concurrent walks never see each other's skips. When it is nil, each skip is
+  recorded through `Anomalies()` under the op `catalog_walk`.
+- **Limits.** A leaf that neither the chain nor the index reaches cannot be
+  found by any walk. The header's leaf-record count is the only witness to a
+  leaf whose own record count is too low, since that looks exactly like a
+  deletion. A header damaged in its count and in one other field at once can
+  therefore hide entries from every walk. libhfs does not replay the journal, so
+  a crash-consistent snapshot taken mid-transaction may disagree with its own
+  header count and be refused with `record-count`; none of the 14 images in the
+  test corpus does.
+
 ## Stopping a walk
 
 Every `Walk*` method takes a callback, and returning `ErrStopWalk` from one ends
@@ -511,8 +591,14 @@ if vol.AnomalyCount() > 0 {
 
 A non-zero `AnomalyCount` is a finding about the volume, not merely a
 performance note: it means part of the filesystem metadata is inconsistent.
-Results remain correct, because the fallback path is an exhaustive walk of every
-node in the tree.
+
+The fallback walks the whole tree, but it steps over what it cannot parse in
+turn, and on HFS+ an unparseable index record silently drops the subtree
+beneath it. On a damaged volume a lookup's `ErrNotFound` is therefore not proof
+that a record is absent, and a listing may be short. `Anomalies()` keeps one
+entry per kind of fault for the whole volume and is never reset, so it cannot
+say what one call lost. For an inventory that must be complete, or must say
+exactly what it is missing, use the walks with options above.
 
 ## Deleted-record recovery
 
@@ -572,6 +658,18 @@ Those tests reconcile the catalog walk against the volume header's own file and
 folder counts, check keyed lookups against an exhaustive walk for every record,
 round-trip every path, and read every file verifying the byte count against the
 recorded logical size.
+
+The strict walk's promise is tested by damage rather than by example. The
+hermetic suite damages every structural byte of three fixtures in turn, which
+takes a few seconds and is skipped under `-short`, and a fuzz target damages two
+bytes at a time:
+
+```bash
+go test -run '^$' -fuzz FuzzWalkWithOptions -fuzztime 10m
+```
+
+Either fails if a strict walk returns nil without an entry the damage did not
+touch.
 
 ## Error Handling
 

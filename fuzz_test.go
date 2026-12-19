@@ -2,14 +2,17 @@ package libhfs
 
 import (
 	"bytes"
+	"context"
 	"math"
+	"sync"
 	"testing"
 )
 
 // Fuzz targets assert one property: arbitrary bytes must never panic and never
 // provoke an unbounded allocation. Wrong answers on garbage input are
 // acceptable; crashing on it is not, because a forensic tool is routinely
-// pointed at damaged and hostile images.
+// pointed at damaged and hostile images. FuzzWalkWithOptions is the exception:
+// the strict walks promise an answer on damaged input, so it checks one.
 //
 // Run longer than the seed corpus with, for example:
 //
@@ -24,6 +27,69 @@ import (
 // Clearing the cache does not change it, and a small-input target in this file
 // sustains 180k execs/sec unaffected. Fuzzing is working; only the counter is
 // wrong, so judge a run by whether it reports a failure, not by the rate.
+
+// FuzzWalkWithOptions is the one target here that checks an answer as well as
+// survival. It damages fixed fixtures at two offsets and holds the strict walks
+// to their promise, using the oracle in walkskip_test.go: a strict walk that
+// returns nil has delivered every record the damage did not touch. Damaging a
+// known volume, rather than fuzzing whole images as FuzzOpen does, is what
+// leaves something to compare the answer with.
+func FuzzWalkWithOptions(f *testing.F) {
+	leaf := func(n uint32) uint32 { return uint32(fixtureCatalogBase) + n*uint32(validTreeNodeSize) }
+	leafRecords := uint32(fixtureCatalogBase) + btreeNodeDescSize + btHdrLeafRecords
+	const lowByte = 3 // of a big-endian uint32
+	const target = uint32(20)
+
+	f.Add(uint8(0), uint32(0), byte(0), uint32(0), byte(0))
+	// A leaf chain cycle, a chain that ends early, and an index node of the
+	// wrong type: the faults the walk recovers from or refuses.
+	f.Add(uint8(0), leaf(target)+nodeForwardLink+lowByte, byte(packedFirstLeaf), uint32(0), byte(0))
+	f.Add(uint8(0), leaf(target)+nodeForwardLink+lowByte, byte(0), uint32(0), byte(0))
+	f.Add(uint8(0), leaf(packedIndexNode)+nodeType, byte(btreeNodeTypeMap), uint32(0), byte(0))
+	// The leaf's record count and the header's lowered together: the one pair
+	// of edits no walk can see through, which the oracle exempts.
+	f.Add(uint8(0), leaf(target)+nodeNumRecords+1, byte(validTreeRecordsPerLeaf-1),
+		leafRecords+lowByte, byte(validTreeRecordCount-1))
+	f.Add(uint8(1), uint32(0), byte(0), uint32(0), byte(0))
+	f.Add(uint8(2), uint32(0), byte(0), uint32(0), byte(0))
+
+	f.Fuzz(func(t *testing.T, fixture uint8, off1 uint32, val1 byte, off2 uint32, val2 byte) {
+		o := fuzzOracle(t, int(fixture)%len(oracleFixtures))
+		img := append([]byte(nil), o.img...)
+		mutated := make([]int, 0, 2)
+		for _, m := range []struct {
+			off uint32
+			val byte
+		}{{off1, val1}, {off2, val2}} {
+			i := int(m.off % uint32(len(img)))
+			img[i] = m.val
+			mutated = append(mutated, i)
+		}
+		if msg := o.check(img, mutated); msg != "" {
+			t.Fatalf("fixture %s, bytes %v: %s", oracleFixtures[int(fixture)%len(oracleFixtures)].name, mutated, msg)
+		}
+	})
+}
+
+// fuzzOracles holds one oracle per fixture for the life of a fuzz worker:
+// building one walks the healthy fixture, which would otherwise dominate each
+// execution.
+var (
+	fuzzOraclesOnce sync.Once
+	fuzzOracles     []*walkOracle
+)
+
+func fuzzOracle(tb testing.TB, i int) *walkOracle {
+	fuzzOraclesOnce.Do(func() {
+		for _, fx := range oracleFixtures {
+			fuzzOracles = append(fuzzOracles, newWalkOracle(tb, fx.build(tb)))
+		}
+	})
+	if len(fuzzOracles) != len(oracleFixtures) {
+		tb.Fatal("the fuzz oracles failed to build in an earlier execution")
+	}
+	return fuzzOracles[i]
+}
 
 func FuzzOpen(f *testing.F) {
 	f.Add(buildValidCatalogImage(f))
@@ -70,6 +136,11 @@ func FuzzOpen(f *testing.F) {
 		// HFS, so it is the kind of thing an adversarial length byte breaks.
 		_, _ = vol.VolumeName()
 		_ = vol.WalkPaths(func(string, CatalogRecord) error { return nil })
+		noSkip := func(string, SkipLocation, SkipReason, error) error { return nil }
+		_ = vol.WalkPathsWithOptions(context.Background(), WalkOptions{OnSkip: noSkip},
+			func(string, CatalogRecord) error { return nil })
+		_ = vol.WalkCatalogWithOptions(context.Background(), WalkOptions{StopOnReadError: true},
+			func(CatalogRecord) error { return nil })
 		// Report(nil) omits the file listing by default, which is what keeps
 		// this affordable to fuzz; the listing itself is covered separately.
 		_, _ = vol.Report(nil)

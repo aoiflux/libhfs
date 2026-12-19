@@ -257,6 +257,14 @@ func (v *Volume) WalkCatalogContext(ctx context.Context, cb func(CatalogRecord) 
 	})
 }
 
+// WalkCatalog calls cb for every record in the catalog, thread records
+// included, in B-tree key order.
+//
+// On a damaged catalog it steps over what it cannot read as
+// [Volume.WalkPaths] does: it records each kind of fault through
+// [Volume.Anomalies] and returns nil, unless a leaf cannot be read at all.
+// [Volume.WalkCatalogWithOptions] is the form that reports every loss, or
+// refuses the volume.
 func (v *Volume) WalkCatalog(cb func(CatalogRecord) error) error {
 	if cb == nil {
 		return nil

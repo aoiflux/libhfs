@@ -1,0 +1,6 @@
+go test fuzz v1
+byte('8')
+uint32(49175)
+byte('\x00')
+uint32(8225)
+byte('Ã')

@@ -605,22 +605,29 @@ func buildValidCatalogImage(tb testing.TB) []byte {
 	tb.Helper()
 
 	nodes, nodeSize := buildValidCatalogNodes(tb)
+	return layoutCatalogImage(nodes, nodeSize)
+}
 
-	// One contiguous extent holding the whole tree.
-	const (
-		blockSize         = uint32(4096)
-		catalogStartBlock = uint32(2)
-	)
+// Where layoutCatalogImage puts the catalog: one contiguous extent starting at
+// this block, so node n begins at fixtureCatalogBase + n*nodeSize.
+const (
+	fixtureBlockSize         = uint32(4096)
+	fixtureCatalogStartBlock = uint32(2)
+	fixtureCatalogBase       = int64(fixtureCatalogStartBlock) * int64(fixtureBlockSize)
+)
+
+// layoutCatalogImage places catalog node images, indexed by node number, in an
+// HFS+ volume as one contiguous extent.
+func layoutCatalogImage(nodes [][]byte, nodeSize uint16) []byte {
 	treeBytes := len(nodes) * int(nodeSize)
-	catalogBlocks := uint32((treeBytes + int(blockSize) - 1) / int(blockSize))
+	catalogBlocks := uint32((treeBytes + int(fixtureBlockSize) - 1) / int(fixtureBlockSize))
 
-	img := make([]byte, int(catalogStartBlock+catalogBlocks)*int(blockSize))
-	writeCatalogVolumeHeader(img, blockSize, uint64(catalogBlocks)*uint64(blockSize), catalogBlocks,
-		[]ExtentDescriptor{{StartBlock: catalogStartBlock, BlockCount: catalogBlocks}})
+	img := make([]byte, int(fixtureCatalogStartBlock+catalogBlocks)*int(fixtureBlockSize))
+	writeCatalogVolumeHeader(img, fixtureBlockSize, uint64(catalogBlocks)*uint64(fixtureBlockSize), catalogBlocks,
+		[]ExtentDescriptor{{StartBlock: fixtureCatalogStartBlock, BlockCount: catalogBlocks}})
 
-	base := int(catalogStartBlock * blockSize)
 	for i, node := range nodes {
-		off := base + i*int(nodeSize)
+		off := int(fixtureCatalogBase) + i*int(nodeSize)
 		copy(img[off:off+int(nodeSize)], node)
 	}
 	return img
@@ -744,11 +751,6 @@ func writeCatalogVolumeHeader(img []byte, blockSize uint32, logicalSize uint64, 
 func buildValidCatalogNodes(tb testing.TB) ([][]byte, uint16) {
 	tb.Helper()
 
-	const (
-		nodeSize       = uint16(2048)
-		recordsPerLeaf = 4
-	)
-
 	var entries []catalogEntry
 
 	// Records must be emitted in B-tree key order: parent CNID ascending, then
@@ -794,8 +796,28 @@ func buildValidCatalogNodes(tb testing.TB) ([][]byte, uint16) {
 		}
 	}
 
-	return packCatalogTree(tb, entries, nodeSize, recordsPerLeaf)
+	return packCatalogTree(tb, entries, validTreeNodeSize, validTreeRecordsPerLeaf)
 }
+
+// The valid tree's geometry. Tests that damage one node address it through
+// these rather than through literal node numbers, which would silently aim at
+// the wrong leaf if the fixture grew.
+const (
+	validTreeNodeSize       = uint16(2048)
+	validTreeRecordsPerLeaf = 4
+
+	// The root folder record and its thread, then per directory a folder
+	// record, a thread and its files, then a thread per file.
+	validTreeRecordCount = 2 + validTreeDirCount*(2+validTreeFilesPerDir) + validTreeFileCount
+)
+
+// Where packCatalogTree puts each kind of node: the header, one index node,
+// then the leaves in key order.
+const (
+	packedHeaderNode = uint32(0)
+	packedIndexNode  = uint32(1)
+	packedFirstLeaf  = uint32(2)
+)
 
 // catalogEntry is one catalog record with the key it is filed under, in the
 // form packCatalogTree expects.
@@ -839,11 +861,11 @@ func packCatalogTree(tb testing.TB, entries []catalogEntry, nodeSize uint16, rec
 	}
 
 	const (
-		headerNodeNum = uint32(0)
-		indexNodeNum  = uint32(1)
-		firstLeafNum  = uint32(2)
+		headerNodeNum = packedHeaderNode
+		indexNodeNum  = packedIndexNode
+		firstLeafNum  = packedFirstLeaf
 	)
-	totalNodes := uint32(2 + len(leaves))
+	totalNodes := firstLeafNum + uint32(len(leaves))
 	lastLeafNum := firstLeafNum + uint32(len(leaves)) - 1
 
 	nodes := make([][]byte, totalNodes)
@@ -851,6 +873,10 @@ func packCatalogTree(tb testing.TB, entries []catalogEntry, nodeSize uint16, rec
 	hdrRec := buildBTreeHeaderRecordBytesAt(nodeSize, totalNodes, indexNodeNum, firstLeafNum)
 	binary.BigEndian.PutUint32(hdrRec[14:18], lastLeafNum)
 	binary.BigEndian.PutUint16(hdrRec[0:2], 2) // depth: index root + leaves
+	// The true leaf-record count. The shared header builder writes a token 3,
+	// and a walk that checks the count against the leaves would then be
+	// testing the fixture rather than the volume.
+	binary.BigEndian.PutUint32(hdrRec[btHdrLeafRecords:btHdrLeafRecords+4], uint32(len(entries)))
 	nodes[headerNodeNum] = makeNode(nodeSize, btreeNodeTypeHead, [][]byte{hdrRec})
 
 	// Index root: one record per leaf, key = that leaf's true first key.

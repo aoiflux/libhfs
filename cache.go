@@ -102,6 +102,11 @@ type Anomaly struct {
 // the order they were first seen. Repeats of an already-recorded (Op, Detail)
 // pair are counted but not appended.
 //
+// This is a summary of what kinds of damage the volume has shown, shared by
+// every operation on it and never reset. It is not a count of what was lost,
+// and it cannot say which walk met what. A caller that needs each omission
+// from one walk sets [WalkOptions.OnSkip].
+//
 // Safe for concurrent use.
 func (v *Volume) Anomalies() []Anomaly {
 	if v == nil {

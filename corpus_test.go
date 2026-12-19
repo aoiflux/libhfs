@@ -2,10 +2,13 @@ package libhfs
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -93,6 +96,73 @@ func TestCorpusOpen(t *testing.T) {
 	if _, err := vol.GetRootDirectory(); err != nil {
 		t.Fatalf("GetRootDirectory: %v", err)
 	}
+}
+
+// TestCorpusWalkWithOptionsMatchesLegacy holds the walks with options to "no
+// change on a sound volume" where it matters most: a real one. Each check the
+// new walks add (index against chain, slots, keys, names, the header's record
+// count) must find nothing on an undamaged image, or it is the check that is
+// wrong.
+func TestCorpusWalkWithOptionsMatchesLegacy(t *testing.T) {
+	vol, cleanup := corpusVolume(t)
+	defer cleanup()
+
+	type entry struct {
+		path string
+		rec  CatalogRecord
+	}
+	var wantPaths []entry
+	if err := vol.WalkPaths(func(p string, r CatalogRecord) error {
+		wantPaths = append(wantPaths, entry{p, r})
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkPaths: %v", err)
+	}
+	var wantCatalog []CatalogRecord
+	if err := vol.WalkCatalog(func(r CatalogRecord) error {
+		wantCatalog = append(wantCatalog, r)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkCatalog: %v", err)
+	}
+
+	for _, strict := range []bool{true, false} {
+		var skips []string
+		opts := WalkOptions{
+			StopOnReadError: strict,
+			OnSkip: func(path string, at SkipLocation, reason SkipReason, err error) error {
+				skips = append(skips, fmt.Sprintf("%s at %+v (%q): %v", reason, at, path, err))
+				return nil
+			},
+		}
+
+		var gotPaths []entry
+		err := vol.WalkPathsWithOptions(context.Background(), opts, func(p string, r CatalogRecord) error {
+			gotPaths = append(gotPaths, entry{p, r})
+			return nil
+		})
+		if err != nil || len(skips) != 0 {
+			t.Fatalf("paths walk (strict %v) returned %v with skips %v", strict, err, skips)
+		}
+		if !reflect.DeepEqual(gotPaths, wantPaths) {
+			t.Errorf("paths walk (strict %v) delivered %d entries, WalkPaths %d, or they differ",
+				strict, len(gotPaths), len(wantPaths))
+		}
+
+		var gotCatalog []CatalogRecord
+		err = vol.WalkCatalogWithOptions(context.Background(), opts, func(r CatalogRecord) error {
+			gotCatalog = append(gotCatalog, r)
+			return nil
+		})
+		if err != nil || len(skips) != 0 {
+			t.Fatalf("catalog walk (strict %v) returned %v with skips %v", strict, err, skips)
+		}
+		if !reflect.DeepEqual(gotCatalog, wantCatalog) {
+			t.Errorf("catalog walk (strict %v) delivered %d records, WalkCatalog %d, or they differ",
+				strict, len(gotCatalog), len(wantCatalog))
+		}
+	}
+	t.Logf("%d paths and %d catalog records, identical in both modes", len(wantPaths), len(wantCatalog))
 }
 
 // The volume header's own file and folder counts are an independent check on

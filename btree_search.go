@@ -76,15 +76,18 @@ func (s *btreeSearcher[K]) isEmpty() bool {
 	return s.header.RootNode == 0 || s.header.LeafRecords == 0
 }
 
+// btreeDepthSlack is how many levels beyond the header's Depth a descent may go.
+// A well-formed tree needs exactly Depth levels. The slack absorbs headers that
+// under-report depth without letting a malformed tree spin.
+const btreeDepthSlack = 4
+
 // findLeaf descends from the root to the leaf node that would hold target,
 // following the last index key that is <= target at each level.
 func (s *btreeSearcher[K]) findLeaf(target K) (uint32, error) {
 	node := s.header.RootNode
 	visited := make(map[uint32]struct{})
 
-	// A well-formed tree needs exactly Depth levels. The slack absorbs headers
-	// that under-report depth without letting a malformed tree spin.
-	maxDepth := int(s.header.Depth) + 4
+	maxDepth := int(s.header.Depth) + btreeDepthSlack
 
 	for range maxDepth + 1 {
 		if _, seen := visited[node]; seen {

@@ -220,6 +220,15 @@ type PathRecord struct {
 // looked up only for directories the walk has not yet reached, so the cost and
 // the memory both scale with the number of directories rather than the number
 // of files.
+//
+// On a damaged catalog this walk steps over what it cannot read and still
+// returns nil: a record that does not decode, a record or a whole leaf whose
+// slot or key is unusable, and every leaf past a cycle or a broken link in the
+// leaf chain. Each is recorded through [Volume.Anomalies], which keeps one
+// entry per kind of fault, so nothing here says how much was lost; an
+// unreadable leaf ends the walk with an error. A caller that must know what an
+// inventory is missing, or must refuse an incomplete one, wants
+// [Volume.WalkPathsWithOptions].
 func (v *Volume) WalkPaths(cb func(path string, rec CatalogRecord) error) error {
 	if cb == nil {
 		return nil
@@ -234,33 +243,46 @@ func (v *Volume) WalkPaths(cb func(path string, rec CatalogRecord) error) error 
 			v.noteDecodeFailure("catalog_decode", key.ParentCNID)
 			return nil
 		}
-		if rec.Type != CatalogRecordFolder && rec.Type != CatalogRecordFile {
-			return nil
-		}
-		// The root is checked before the empty-name filter: its path is "/"
-		// whatever name the catalog stores for it, and classic HFS volumes
-		// routinely store none.
-		if rec.CNID == rootFolderCNID {
-			return cb("/", rec)
-		}
-		if rec.Name == "" {
-			return nil
-		}
-
-		base, ok := v.dirPath(rec.ParentCNID, memo)
+		path, ok := v.placeRecord(rec, memo)
 		if !ok {
-			v.noteAnomaly("walk_path", int64(rec.ParentCNID),
-				"record's parent chain does not reach the root")
-			return cb("", rec)
-		}
-
-		path := base + "/" + rec.Name
-		if rec.IsDirectory() {
-			memo.put(rec.CNID, pathMemoEntry{path: path})
+			return nil
 		}
 		return cb(path, rec)
 	})
 	return endWalk(err)
+}
+
+// placeRecord returns the path WalkPaths reports a record at, or false for a
+// record it does not report: a thread record, or one with no name.
+//
+// The walks with options place records through this too, so that on a sound
+// volume they cannot drift from WalkPaths.
+func (v *Volume) placeRecord(rec CatalogRecord, memo *pathMemo) (string, bool) {
+	if rec.Type != CatalogRecordFolder && rec.Type != CatalogRecordFile {
+		return "", false
+	}
+	// The root is checked before the empty-name filter: its path is "/"
+	// whatever name the catalog stores for it, and classic HFS volumes
+	// routinely store none.
+	if rec.CNID == rootFolderCNID {
+		return "/", true
+	}
+	if rec.Name == "" {
+		return "", false
+	}
+
+	base, ok := v.dirPath(rec.ParentCNID, memo)
+	if !ok {
+		v.noteAnomaly("walk_path", int64(rec.ParentCNID),
+			"record's parent chain does not reach the root")
+		return "", true
+	}
+
+	path := base + "/" + rec.Name
+	if rec.IsDirectory() {
+		memo.put(rec.CNID, pathMemoEntry{path: path})
+	}
+	return path, true
 }
 
 // WalkPathsContext is [Volume.WalkPaths] with cancellation.

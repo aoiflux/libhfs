@@ -61,6 +61,14 @@ func walkStopCases() []walkStopCase {
 		{"WalkPathsContext", tree, func(v *Volume, body func() error) error {
 			return v.WalkPathsContext(context.Background(), func(string, CatalogRecord) error { return body() })
 		}},
+		{"WalkPathsWithOptions", tree, func(v *Volume, body func() error) error {
+			return v.WalkPathsWithOptions(context.Background(), WalkOptions{StopOnReadError: true},
+				func(string, CatalogRecord) error { return body() })
+		}},
+		{"WalkCatalogWithOptions", tree, func(v *Volume, body func() error) error {
+			return v.WalkCatalogWithOptions(context.Background(), WalkOptions{StopOnReadError: true},
+				func(CatalogRecord) error { return body() })
+		}},
 		{"WalkXAttrs", xattrs, func(v *Volume, body func() error) error {
 			return v.WalkXAttrs(func(XAttr) error { return body() })
 		}},
