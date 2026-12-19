@@ -1,2 +1,6 @@
 # CodeGraph index — local tooling state, regenerated per machine.
 .codegraph/
+
+# Windows build output — `go build` in an example drops a binary next to its
+# source; binaries are rebuilt from source, never committed.
+*.exe
