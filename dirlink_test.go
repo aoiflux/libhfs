@@ -387,13 +387,13 @@ func TestDirectoryHardLinkUsesDirectoryStore(t *testing.T) {
 
 	// The premise: both stores exist, they are different directories, and each
 	// really does hold an object named for dlLinkRef.
-	fileStore, ok := vol.privateDirCNID(storeFileLinks)
-	if !ok {
-		t.Fatal("no file-link store found; the fixture is not testing what it claims")
+	fileStore, ok, err := vol.privateDirCNID(storeFileLinks)
+	if err != nil || !ok {
+		t.Fatalf("no file-link store found (%v); the fixture is not testing what it claims", err)
 	}
-	dirStore, ok := vol.privateDirCNID(storeDirLinks)
-	if !ok {
-		t.Fatal("no directory-link store found; the fixture is not testing what it claims")
+	dirStore, ok, err := vol.privateDirCNID(storeDirLinks)
+	if err != nil || !ok {
+		t.Fatalf("no directory-link store found (%v); the fixture is not testing what it claims", err)
 	}
 	if fileStore == dirStore {
 		t.Fatalf("both stores resolved to CNID %d; the two names were not told apart",
@@ -403,9 +403,9 @@ func TestDirectoryHardLinkUsesDirectoryStore(t *testing.T) {
 		t.Fatalf("stores = file %d, dir %d; want %d and %d",
 			fileStore, dirStore, dlFilePrivCNID, dlDirPrivCNID)
 	}
-	if _, ok := vol.findInodeByName(dlLinkRef, LinkHardFile); !ok {
-		t.Fatalf("no iNode%d in the file store; the wrong-store case cannot fire",
-			dlLinkRef)
+	if _, ok, err := vol.findInodeByName(dlLinkRef, LinkHardFile); err != nil || !ok {
+		t.Fatalf("no iNode%d in the file store (%v); the wrong-store case cannot fire",
+			dlLinkRef, err)
 	}
 
 	// The decisive part: resolution lands on the folder, not on iNode555.
@@ -516,15 +516,15 @@ func TestFileLinkStoreAbsentIsNotTheDirectoryStore(t *testing.T) {
 
 	// The premise: the directory store is present, so there is something for
 	// the file-store search to wrongly latch onto.
-	dirStore, ok := vol.privateDirCNID(storeDirLinks)
-	if !ok || dirStore != dlDirPrivCNID {
-		t.Fatalf("directory store = %d (found %v), want %d — the fixture is not "+
-			"testing what it claims", dirStore, ok, dlDirPrivCNID)
+	dirStore, ok, err := vol.privateDirCNID(storeDirLinks)
+	if err != nil || !ok || dirStore != dlDirPrivCNID {
+		t.Fatalf("directory store = %d (found %v, %v), want %d — the fixture is not "+
+			"testing what it claims", dirStore, ok, err, dlDirPrivCNID)
 	}
 
-	if cnid, ok := vol.privateDirCNID(storeFileLinks); ok {
-		t.Errorf("file store reported at CNID %d on a volume that has none; "+
-			"the directory store is at %d", cnid, dirStore)
+	if cnid, ok, err := vol.privateDirCNID(storeFileLinks); err != nil || ok {
+		t.Errorf("file store reported at CNID %d (%v) on a volume that has none; "+
+			"the directory store is at %d", cnid, err, dirStore)
 	}
 
 	// The directory link must still resolve — removing one store does not
@@ -569,9 +569,9 @@ func TestHardLinkInodeClaimingToBeALink(t *testing.T) {
 	if ino.DataFork.LogicalSize == 0 {
 		t.Fatal("inode has no data fork; a wrong answer could not be distinguished")
 	}
-	if _, ok := vol.findInodeByName(dlOrphanRef, LinkHardFile); ok {
-		t.Fatalf("iNode%d exists; the second hop would succeed and this test "+
-			"would prove nothing", dlOrphanRef)
+	if _, ok, err := vol.findInodeByName(dlOrphanRef, LinkHardFile); err != nil || ok {
+		t.Fatalf("iNode%d exists or could not be searched for (%v); the second hop "+
+			"would succeed and this test would prove nothing", dlOrphanRef, err)
 	}
 
 	// One hop, and it lands on the inode.

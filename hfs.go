@@ -252,14 +252,11 @@ func openAt(r io.ReaderAt, volumeStart int64) (*Volume, error) {
 
 	derived := int64(0)
 	if be16(buf[0:2]) == signatureHFS {
-		embeddedOffset, ok := parseHFSWrapperEmbeddedOffset(buf)
-		if !ok {
-			// Either a plain classic HFS volume, or a wrapper whose embedded
-			// extent is unusable. Both are read as classic HFS: the MDB is a
-			// complete, valid volume header in its own right, so the wrapper's
-			// own filesystem is still readable even when the HFS+ volume it
-			// points at is not. Reporting an error instead would discard
-			// recoverable data.
+		embeddedOffset, wrapped, err := parseHFSWrapperEmbeddedOffset(buf, volumeStart)
+		if err != nil {
+			return nil, err
+		}
+		if !wrapped {
 			hdr, hfsBase, vbmStart, err := parseHFSMasterDirectoryBlock(buf, volumeStart)
 			if err != nil {
 				return nil, err
@@ -291,7 +288,19 @@ func openAt(r io.ReaderAt, volumeStart int64) (*Volume, error) {
 		return nil, err
 	}
 
-	return newVolume(r, kind, hdr, volumeStart, derived), nil
+	vol := newVolume(r, kind, hdr, volumeStart, derived)
+	if kind == KindHFSX {
+		// HFSX records whether names compare case-sensitively in its catalog's
+		// B-tree header, not in the volume header. Every path lookup and
+		// [Volume.Capabilities] depends on it, so a volume that does not say
+		// cannot be read correctly, and is refused here rather than guessed at.
+		cat, err := vol.CatalogBTreeHeader()
+		if err != nil {
+			return nil, err
+		}
+		vol.caseSensitive = cat.CompType == btreeCompTypeSensitive
+	}
+	return vol, nil
 }
 
 // readVolumeStartHeader reads the header at the start of the volume, reporting

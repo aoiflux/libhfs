@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestCatalogTraversalAndLookup(t *testing.T) {
@@ -318,11 +319,19 @@ func buildBTreeHeaderRecordBytesWithCompType(nodeSize uint16, totalNodes uint32,
 	return r
 }
 
+// fixtureLeafRecordsFloor is the leaf-record count the shared header builder
+// writes. Hand-built fixtures do not count their records, and a walk checks the
+// count as a floor: a header claiming more records than the leaves hold is a
+// loss. The smallest count a tree with a leaf can hold keeps that check from
+// failing on a fixture's guess, while keyed search still sees a tree that is
+// not empty. A fixture whose count matters writes the true one.
+const fixtureLeafRecordsFloor = 1
+
 func buildBTreeHeaderRecordBytes(nodeSize uint16, totalNodes uint32, rootNode uint32) []byte {
 	r := make([]byte, btreeHeaderRecSize)
 	binary.BigEndian.PutUint16(r[0:2], 2)
 	binary.BigEndian.PutUint32(r[2:6], rootNode)
-	binary.BigEndian.PutUint32(r[6:10], 3)
+	binary.BigEndian.PutUint32(r[btHdrLeafRecords:btHdrLeafRecords+4], fixtureLeafRecordsFloor)
 	binary.BigEndian.PutUint32(r[10:14], 2)
 	binary.BigEndian.PutUint32(r[14:18], 3)
 	binary.BigEndian.PutUint16(r[18:20], nodeSize)
@@ -357,14 +366,16 @@ func makeNode(nodeSize uint16, nodeType int8, records [][]byte) []byte {
 	return node
 }
 
+// buildCatalogKey encodes the name as HFS+ stores it, in UTF-16 code units, so
+// a character outside the Basic Multilingual Plane takes two.
 func buildCatalogKey(parent uint32, name string) []byte {
-	nameRunes := []rune(name)
-	body := make([]byte, 6+len(nameRunes)*2)
+	units := utf16.Encode([]rune(name))
+	body := make([]byte, 6+len(units)*2)
 	binary.BigEndian.PutUint32(body[0:4], parent)
-	binary.BigEndian.PutUint16(body[4:6], uint16(len(nameRunes)))
-	for i, r := range nameRunes {
+	binary.BigEndian.PutUint16(body[4:6], uint16(len(units)))
+	for i, u := range units {
 		base := 6 + i*2
-		binary.BigEndian.PutUint16(body[base:base+2], uint16(r))
+		binary.BigEndian.PutUint16(body[base:base+2], u)
 	}
 	out := make([]byte, 2+len(body))
 	binary.BigEndian.PutUint16(out[0:2], uint16(len(body)))
@@ -394,14 +405,14 @@ func buildFileRecord(cnid uint32) []byte {
 }
 
 func buildThreadRecord(recType uint16, parentCNID uint32, name string) []byte {
-	nameRunes := []rune(name)
-	r := make([]byte, 10+len(nameRunes)*2)
+	units := utf16.Encode([]rune(name))
+	r := make([]byte, 10+len(units)*2)
 	binary.BigEndian.PutUint16(r[0:2], recType)
 	binary.BigEndian.PutUint32(r[4:8], parentCNID)
-	binary.BigEndian.PutUint16(r[8:10], uint16(len(nameRunes)))
-	for i, rn := range nameRunes {
+	binary.BigEndian.PutUint16(r[8:10], uint16(len(units)))
+	for i, u := range units {
 		base := 10 + i*2
-		binary.BigEndian.PutUint16(r[base:base+2], uint16(rn))
+		binary.BigEndian.PutUint16(r[base:base+2], u)
 	}
 	return r
 }
@@ -492,7 +503,9 @@ func TestWalkCatalogUsesLeafChain(t *testing.T) {
 	hdrRec := buildBTreeHeaderRecordBytes(nodeSize, totalNodes, 1)
 	// override LastLeafNode to 4
 	binary.BigEndian.PutUint32(hdrRec[14:18], 4)
-	writeNode(0, makeNode(nodeSize, btreeNodeTypeHead, [][]byte{hdrRec}))
+	// The index does not name leaf 4, so the walk asks the node map whether
+	// the leaf the chain reaches is live; this one says every node is.
+	writeNode(0, headerNodeWithNodeMap(nodeSize, hdrRec, totalNodes, noFreeNode))
 
 	// Index root: only pointers to leaves 2 and 3 (leaf 4 would be unreachable by tree walk)
 	idxRec1 := append(buildCatalogKey(rootFolderCNID, ""), u32be(2)...)

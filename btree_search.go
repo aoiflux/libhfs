@@ -1,6 +1,7 @@
 package libhfs
 
 import (
+	"context"
 	"errors"
 )
 
@@ -29,6 +30,11 @@ type keyOps[K any] struct {
 	parse func(raw []byte) (K, int, error)
 	// compare orders two keys, returning <0, 0 or >0.
 	compare func(a, b K) int
+	// lead is the CNID a key leads with: the parent in the catalog, the file in
+	// the extents and attributes trees. Keys ascend by it on every volume,
+	// whatever order the volume gives names, so it is what a check on keys a
+	// search did not ask for compares.
+	lead func(k K) uint32
 }
 
 // btreeSearcher performs ordered descent over one B-tree.
@@ -72,9 +78,37 @@ func (s *btreeSearcher[K]) readNode(nodeNum uint32) ([]byte, BTreeNodeDescriptor
 // formatted but carry no root node. That is ordinary, not corruption, so it
 // must not be reported as a degraded tree — doing so both raised false
 // anomalies and sent every lookup down the linear fallback.
+//
+// An empty tree says so in every field: no root, no first leaf, no records.
+// A header that says so in one and not another is damaged, and taking the
+// word of the one that says empty answered "absent" for records the tree
+// holds. Descent instead fails on it, and the lookup reads the leaves.
 func (s *btreeSearcher[K]) isEmpty() bool {
-	return s.header.RootNode == 0 || s.header.LeafRecords == 0
+	h := s.header
+	return h.RootNode == 0 && h.FirstLeafNode == 0 && h.LeafRecords == 0
 }
+
+// errNodeHeight checks a node's height against its type and its parent's. A
+// height says how far above the leaves a node is, 1 for a leaf, and a node
+// whose height contradicts its type or its parent's has been damaged: an index
+// node retyped as a leaf, for one, ends descent above the leaves and answers
+// from index keys. A height of zero is not checked, because a tree that records
+// none has nothing to contradict.
+func errNodeHeight(desc BTreeNodeDescriptor, parentHeight uint8) error {
+	if desc.Height == 0 {
+		return nil
+	}
+	if parentHeight != 0 && desc.Height != parentHeight-1 {
+		return errSearchDegraded
+	}
+	if (desc.Type == btreeNodeTypeLeaf) != (desc.Height == leafNodeHeight) {
+		return errSearchDegraded
+	}
+	return nil
+}
+
+// leafNodeHeight is a leaf's height (TN1150, "Node Descriptor").
+const leafNodeHeight = 1
 
 // btreeDepthSlack is how many levels beyond the header's Depth a descent may go.
 // A well-formed tree needs exactly Depth levels. The slack absorbs headers that
@@ -89,6 +123,7 @@ func (s *btreeSearcher[K]) findLeaf(target K) (uint32, error) {
 
 	maxDepth := int(s.header.Depth) + btreeDepthSlack
 
+	var parentHeight uint8
 	for range maxDepth + 1 {
 		if _, seen := visited[node]; seen {
 			return 0, errSearchDegraded
@@ -99,6 +134,10 @@ func (s *btreeSearcher[K]) findLeaf(target K) (uint32, error) {
 		if err != nil {
 			return 0, err
 		}
+		if err := errNodeHeight(desc, parentHeight); err != nil {
+			return 0, err
+		}
+		parentHeight = desc.Height
 
 		switch desc.Type {
 		case btreeNodeTypeLeaf:
@@ -151,10 +190,19 @@ func (s *btreeSearcher[K]) descendIndex(buf []byte, desc BTreeNodeDescriptor, ta
 	return next, nil
 }
 
+// recordRef names one leaf record by its node and offset-table slot. Keyed
+// descent and the full leaf read number slots the same way, which is what lets
+// a fallback tell the records descent already delivered from the rest.
+type recordRef struct {
+	node uint32
+	slot int
+}
+
 // scanFrom descends to target and then walks leaf records in key order,
 // following the leaf chain, starting at the first key >= target. cb reports
-// whether to continue; returning false stops the scan cleanly.
-func (s *btreeSearcher[K]) scanFrom(target K, cb func(K, []byte) (bool, error)) error {
+// whether to continue; returning false says the key is past what the caller
+// wants, and stops the scan once [btreeSearcher.confirmPast] agrees.
+func (s *btreeSearcher[K]) scanFrom(target K, cb func(recordRef, K, []byte) (bool, error)) error {
 	if s.isEmpty() {
 		return nil
 	}
@@ -167,6 +215,7 @@ func (s *btreeSearcher[K]) scanFrom(target K, cb func(K, []byte) (bool, error)) 
 	visited := make(map[uint32]struct{})
 	started := false
 	firstLeaf := true
+	var prev uint32
 
 	for leaf != 0 {
 		if _, seen := visited[leaf]; seen {
@@ -181,6 +230,9 @@ func (s *btreeSearcher[K]) scanFrom(target K, cb func(K, []byte) (bool, error)) 
 		if desc.Type != btreeNodeTypeLeaf {
 			return errSearchDegraded
 		}
+		if err := s.errChainStep(leaf, prev, desc); err != nil {
+			return err
+		}
 		recs, err := orderedNodeRecords(buf, desc)
 		if err != nil {
 			return errSearchDegraded
@@ -188,12 +240,12 @@ func (s *btreeSearcher[K]) scanFrom(target K, cb func(K, []byte) (bool, error)) 
 
 		if firstLeaf {
 			firstLeaf = false
-			if err := s.checkLanding(leaf, recs, target); err != nil {
+			if err := s.checkLanding(leaf, desc, recs, target); err != nil {
 				return err
 			}
 		}
 
-		for _, rec := range recs {
+		for slot, rec := range recs {
 			k, consumed, err := s.ops.parse(rec)
 			if err != nil || consumed > len(rec) {
 				return errSearchDegraded
@@ -203,44 +255,176 @@ func (s *btreeSearcher[K]) scanFrom(target K, cb func(K, []byte) (bool, error)) 
 					continue
 				}
 				started = true
+			} else if s.ops.lead(k) < s.ops.lead(target) {
+				// Every key after the first one at or past the target sorts
+				// after it too. One that sorts back is damaged, and the keys
+				// after it ascend from it, so taken for the end of the run it
+				// would pass confirmPast and hide the rest of the run.
+				return errSearchDegraded
 			}
-			cont, cbErr := cb(k, rec[consumed:])
+			cont, cbErr := cb(recordRef{node: leaf, slot: slot}, k, rec[consumed:])
 			if cbErr != nil {
 				return &callbackError{err: cbErr}
 			}
 			if !cont {
-				return nil
+				return s.confirmPast(k, leaf, desc, recs[slot+1:])
 			}
 		}
 
+		// The run goes on past this leaf, so a chain that ends here must end
+		// where the tree does. One cut short answered "absent" for every
+		// record in the leaves it lost.
+		if desc.ForwardLink == 0 && leaf != s.header.LastLeafNode {
+			return errSearchDegraded
+		}
+		prev = leaf
 		leaf = desc.ForwardLink
 	}
 	return nil
 }
 
-// checkLanding verifies that descent landed where a well-formed tree says it
-// should, and reports errSearchDegraded when it did not.
+// scanLookahead is how many keys after the one that ends a scan must still
+// ascend for the scan to stand. It bounds how many damaged keys in a row can
+// go unnoticed; two covers any damage to two bytes, the most the fuzz targets
+// make.
+const scanLookahead = 2
+
+// confirmPast checks the keys that follow last, the key that ended a scan.
+// A scan ends at the first key past its target and takes everything after it
+// to be further past. A damaged key that sorts past the target but sits before
+// it would then answer "absent" for the target, and end a directory listing
+// with entries still to come. Whatever sits between such a key and the target
+// sorts before it, the target included, so the keys after a damaged one stop
+// ascending within as many keys as there are damaged ones in a row. rest is
+// what is left of leaf after last.
 //
-// In a valid B-tree each index key equals the first key of the child it points
-// at, so descent — which follows the last index key <= target — always lands on
-// a leaf whose first key is <= target. The single exception is target sorting
-// before every key in the tree, where descent falls back to the leftmost child
-// and reaches the tree's first leaf.
+// Only the CNIDs the keys lead with are compared. A scan ends on a key whose
+// leading CNID is past its target's (scanFrom refuses one that sorts back), so
+// a damaged key that ends one too soon leads with a CNID greater than the keys
+// it hides, and they lead with less than it. Names are not compared
+// because no comparator here sorts them as every volume does: a
+// case-insensitive catalog sorts "apple" ahead of "Banana", and a comparison
+// by code unit took that sound pair for damage and sent the search to a full
+// read of the catalog.
+func (s *btreeSearcher[K]) confirmPast(last K, leaf uint32, desc BTreeNodeDescriptor, rest [][]byte) error {
+	want := scanLookahead
+	for hop := 0; ; hop++ {
+		for _, rec := range rest {
+			k, consumed, err := s.ops.parse(rec)
+			if err != nil || consumed > len(rec) || s.ops.lead(k) < s.ops.lead(last) {
+				return errSearchDegraded
+			}
+			if want--; want == 0 {
+				return nil
+			}
+			last = k
+		}
+		if desc.ForwardLink == 0 {
+			if leaf != s.header.LastLeafNode {
+				return errSearchDegraded
+			}
+			return nil
+		}
+		// Every leaf the chain links to holds a record, so this many hops
+		// reach enough keys unless the chain is damaged.
+		if hop == scanLookahead {
+			return errSearchDegraded
+		}
+		next := desc.ForwardLink
+		buf, nextDesc, err := s.readNode(next)
+		if err != nil {
+			return err
+		}
+		if nextDesc.Type != btreeNodeTypeLeaf {
+			return errSearchDegraded
+		}
+		if err := s.errChainStep(next, leaf, nextDesc); err != nil {
+			return err
+		}
+		if rest, err = orderedNodeRecords(buf, nextDesc); err != nil {
+			return errSearchDegraded
+		}
+		leaf, desc = next, nextDesc
+	}
+}
+
+// errChainStep checks a leaf a scan reached, from prev when it came along the
+// chain. Each check catches damage that would otherwise lose records without a
+// fault:
 //
-// A landing leaf that violates both conditions proves the index keys disagree
-// with the leaves they index. Without this check descent would quietly skip the
-// records it overshot, under-reporting rather than failing — the worst outcome
-// for a forensic read. Detecting it here converts that into a fallback to the
-// linear walk plus a recorded anomaly.
-func (s *btreeSearcher[K]) checkLanding(leaf uint32, recs [][]byte, target K) error {
-	if len(recs) == 0 {
+//   - A leaf with no records is an empty tree's root or nothing: anywhere else,
+//     or in a tree whose header counts records, its record count has been
+//     damaged. A root moved onto an emptied leaf was once taken for an empty
+//     tree's, and the scan went on past it calling every record it had held
+//     absent.
+//   - A leaf's BackwardLink names the leaf before it, so a ForwardLink damaged
+//     to skip a leaf reaches one that names the leaf skipped. A BackwardLink
+//     of zero is not checked: a tree that records none has nothing to
+//     contradict.
+func (s *btreeSearcher[K]) errChainStep(leaf, prev uint32, desc BTreeNodeDescriptor) error {
+	if desc.NumRecords == 0 && (leaf != s.header.RootNode || s.header.LeafRecords != 0) {
+		return errSearchDegraded
+	}
+	if prev != 0 && desc.BackwardLink != 0 && desc.BackwardLink != prev {
+		return errSearchDegraded
+	}
+	return nil
+}
+
+// checkLanding verifies that descent landed on the leaf that holds target, or
+// would, and reports errSearchDegraded when it did not.
+//
+// That leaf starts at or before target, and the leaf before it ends below
+// target; the scan from it finds everything at or past target. Both ends are
+// checked, because descent follows the root and the index entries, and damage
+// to either sends it past that leaf onto a later one, where a scan calls every
+// record it passed over absent. The first key alone did not show it: a later
+// leaf whose first key was damaged to sort first passed that check, and a root
+// moved onto such a leaf sent every search there, so the root folder listed no
+// entries and gave no error. Checking the leaf before costs one node read,
+// from the node cache when searches cluster, and is what places the landing.
+//
+// The tree's first leaf has no leaf before it, and target sorting before every
+// key reaches it through the leftmost child with its first key past target.
+// The header's word that a leaf is the first is taken only from a leaf that
+// names no leaf before it; moved onto a later leaf, it once let a search start
+// there. A tree that records no backward links leaves only the first key to
+// check.
+func (s *btreeSearcher[K]) checkLanding(leaf uint32, desc BTreeNodeDescriptor, recs [][]byte, target K) error {
+	if len(recs) == 0 || (leaf == s.header.FirstLeafNode && desc.BackwardLink == 0) {
 		return nil
 	}
 	k0, _, err := s.ops.parse(recs[0])
-	if err != nil {
+	if err != nil || s.ops.compare(k0, target) > 0 {
 		return errSearchDegraded
 	}
-	if s.ops.compare(k0, target) > 0 && leaf != s.header.FirstLeafNode {
+	if desc.BackwardLink == 0 {
+		return nil
+	}
+	return s.checkBefore(desc.BackwardLink, target)
+}
+
+// checkBefore checks that prev, the leaf before the one a search landed on,
+// ends below target. A leaf before the landing that holds a key at or past
+// target means descent was sent past where target belongs. Its last key equal
+// to target is a second record under the key, as damage that re-files a record
+// makes: the search would answer with whichever of the two the index happened
+// to point at, and a path climb once took such a copy for a folder's own thread
+// and built a path that is not on the volume.
+func (s *btreeSearcher[K]) checkBefore(prev uint32, target K) error {
+	buf, desc, err := s.readNode(prev)
+	if err != nil {
+		return err
+	}
+	if desc.Type != btreeNodeTypeLeaf {
+		return errSearchDegraded
+	}
+	recs, err := orderedNodeRecords(buf, desc)
+	if err != nil || len(recs) == 0 {
+		return errSearchDegraded
+	}
+	last, _, err := s.ops.parse(recs[len(recs)-1])
+	if err != nil || s.ops.compare(last, target) >= 0 {
 		return errSearchDegraded
 	}
 	return nil
@@ -407,6 +591,7 @@ func (v *Volume) catalogSearcher() (*btreeSearcher[CatalogKey], error) {
 				return parseCatalogKeyForKind(v.kind, raw)
 			},
 			compare: compareCatalogKeys,
+			lead:    func(k CatalogKey) uint32 { return k.ParentCNID },
 		},
 		nodeAt: nodeAt,
 	}, nil
@@ -433,6 +618,7 @@ func (v *Volume) extentsSearcher() (*btreeSearcher[ExtentsKey], error) {
 				return parseExtentsKeyForKind(v.kind, raw)
 			},
 			compare: compareExtentsKeys,
+			lead:    func(k ExtentsKey) uint32 { return k.FileID },
 		},
 		nodeAt: nodeAt,
 	}, nil
@@ -457,6 +643,7 @@ func (v *Volume) attributesSearcher() (*btreeSearcher[attributesKey], error) {
 		ops: keyOps[attributesKey]{
 			parse:   parseAttributesKey,
 			compare: compareAttributesKeys,
+			lead:    func(k attributesKey) uint32 { return k.FileID },
 		},
 		nodeAt: nodeAt,
 	}, nil
@@ -480,97 +667,104 @@ func unwrapSearchErr(err error) (cbErr error, degraded bool) {
 	return nil, true
 }
 
-// walkCatalogChildren invokes cb for every catalog leaf record whose key parent
-// is parent, using keyed descent where possible.
-func (v *Volume) walkCatalogChildren(parent uint32, cb catalogLeafCallback) error {
-	if v.supportsKeyedSearch() {
-		s, err := v.catalogSearcher()
-		if err == nil {
-			target := CatalogKey{ParentCNID: parent}
-			searchErr := s.scanFrom(target, func(k CatalogKey, payload []byte) (bool, error) {
-				if k.ParentCNID != parent {
-					return false, nil // past the run; done
-				}
-				return true, cb(k, payload)
-			})
-			cbErr, degraded := unwrapSearchErr(searchErr)
-			if !degraded {
-				return cbErr
+// leafRecordVisitor handles one leaf record a keyed search found.
+type leafRecordVisitor[K any] func(ref recordRef, key K, payload []byte) error
+
+// searchThenRead runs a keyed search and, when descent cannot complete, reads
+// the whole tree through src instead, handing cb the records want accepts.
+//
+// Descent can fail part-way through a run, after it has delivered some of it.
+// The full read then meets those records again, and they are not delivered a
+// second time: a listing that degraded used to report the start of its run
+// twice. Faults the full read meets go to the skipper src was made with,
+// because descent stopping proves the tree is damaged.
+func searchThenRead[K any](v *Volume, s *btreeSearcher[K], searchErr error, target K, keep func(K) (match, past bool),
+	src func() (*leafSource[K], error), cb leafRecordVisitor[K], anomalyOp string, anomalyAt uint32, what string) error {
+	delivered := make(map[recordRef]bool)
+	if s != nil && searchErr == nil {
+		err := s.scanFrom(target, func(ref recordRef, k K, payload []byte) (bool, error) {
+			match, past := keep(k)
+			if past {
+				return false, nil
 			}
-			v.noteAnomaly("catalog_search", int64(parent),
-				"keyed descent failed; fell back to a full catalog scan")
+			if !match {
+				return true, nil
+			}
+			delivered[ref] = true
+			return true, cb(ref, k, payload)
+		})
+		cbErr, degraded := unwrapSearchErr(err)
+		if !degraded {
+			return cbErr
 		}
+		v.noteAnomaly(anomalyOp, int64(anomalyAt), "keyed descent failed; fell back to a full "+what+" scan")
 	}
 
-	return v.walkCatalogBTree(func(k CatalogKey, payload []byte) error {
-		if k.ParentCNID != parent {
-			return nil
+	leaves, err := src()
+	if err != nil {
+		return err
+	}
+	return leaves.run(func(n uint32, recs []leafRecord[K]) error {
+		for _, r := range recs {
+			ref := recordRef{node: n, slot: r.slot}
+			if match, _ := keep(r.key); !match || delivered[ref] {
+				continue
+			}
+			if err := cb(ref, r.key, r.payload); err != nil {
+				return err
+			}
 		}
-		return cb(k, payload)
+		return nil
 	})
+}
+
+// walkCatalogChildren invokes cb for every catalog leaf record whose key parent
+// is parent, using keyed descent where possible. Faults met when descent fails
+// go to sk.
+func (v *Volume) walkCatalogChildren(ctx context.Context, parent uint32, sk *skipper, cb leafRecordVisitor[CatalogKey]) error {
+	var s *btreeSearcher[CatalogKey]
+	searchErr := errSearchDegraded
+	if v.supportsKeyedSearch() {
+		s, searchErr = v.catalogSearcher()
+	}
+	keep := func(k CatalogKey) (bool, bool) {
+		return k.ParentCNID == parent, k.ParentCNID != parent
+	}
+	return searchThenRead(v, s, searchErr, CatalogKey{ParentCNID: parent}, keep,
+		func() (*leafSource[CatalogKey], error) { return v.catalogLeaves(ctx, sk) },
+		cb, "catalog_search", parent, "catalog")
 }
 
 // walkExtentsForFork invokes cb for every extents-overflow record belonging to
-// the given fork of the given file.
-func (v *Volume) walkExtentsForFork(fileID uint32, forkType uint8, cb extentsLeafCallback) error {
+// the given fork of the given file. Faults met when descent fails go to sk.
+func (v *Volume) walkExtentsForFork(fileID uint32, forkType uint8, sk *skipper, cb leafRecordVisitor[ExtentsKey]) error {
+	var s *btreeSearcher[ExtentsKey]
+	searchErr := errSearchDegraded
 	if v.supportsKeyedSearch() {
-		s, err := v.extentsSearcher()
-		if err == nil {
-			target := ExtentsKey{FileID: fileID, ForkType: forkType}
-			searchErr := s.scanFrom(target, func(k ExtentsKey, payload []byte) (bool, error) {
-				if k.FileID != fileID {
-					return false, nil
-				}
-				if k.ForkType != forkType {
-					// Fork types for one file are contiguous; data (0x00)
-					// precedes resource (0xFF), so keep scanning.
-					return true, nil
-				}
-				return true, cb(k, payload)
-			})
-			cbErr, degraded := unwrapSearchErr(searchErr)
-			if !degraded {
-				return cbErr
-			}
-			v.noteAnomaly("extents_search", int64(fileID),
-				"keyed descent failed; fell back to a full extents scan")
-		}
+		s, searchErr = v.extentsSearcher()
 	}
-
-	return v.walkExtentsBTree(func(k ExtentsKey, payload []byte) error {
-		if k.FileID != fileID || k.ForkType != forkType {
-			return nil
-		}
-		return cb(k, payload)
-	})
+	// Fork types for one file are contiguous, data (0x00) before resource
+	// (0xFF), so a record of the other fork is passed over, not the end.
+	keep := func(k ExtentsKey) (bool, bool) {
+		return k.FileID == fileID && k.ForkType == forkType, k.FileID != fileID
+	}
+	return searchThenRead(v, s, searchErr, ExtentsKey{FileID: fileID, ForkType: forkType}, keep,
+		func() (*leafSource[ExtentsKey], error) { return v.extentsLeaves(context.Background(), sk) },
+		cb, "extents_search", fileID, "extents")
 }
 
 // walkAttributesForFile invokes cb for every attributes record belonging to
-// the given file.
-func (v *Volume) walkAttributesForFile(fileID uint32, cb func(attributesKey, []byte) error) error {
+// the given file. Faults met when descent fails go to sk.
+func (v *Volume) walkAttributesForFile(ctx context.Context, fileID uint32, sk *skipper, cb leafRecordVisitor[attributesKey]) error {
+	var s *btreeSearcher[attributesKey]
+	searchErr := errSearchDegraded
 	if v.supportsKeyedSearch() {
-		s, err := v.attributesSearcher()
-		if err == nil {
-			target := attributesKey{FileID: fileID}
-			searchErr := s.scanFrom(target, func(k attributesKey, payload []byte) (bool, error) {
-				if k.FileID != fileID {
-					return false, nil
-				}
-				return true, cb(k, payload)
-			})
-			cbErr, degraded := unwrapSearchErr(searchErr)
-			if !degraded {
-				return cbErr
-			}
-			v.noteAnomaly("attributes_search", int64(fileID),
-				"keyed descent failed; fell back to a full attributes scan")
-		}
+		s, searchErr = v.attributesSearcher()
 	}
-
-	return v.walkAttributesLeafChain(func(k attributesKey, payload []byte) error {
-		if k.FileID != fileID {
-			return nil
-		}
-		return cb(k, payload)
-	})
+	keep := func(k attributesKey) (bool, bool) {
+		return k.FileID == fileID, k.FileID != fileID
+	}
+	return searchThenRead(v, s, searchErr, attributesKey{FileID: fileID}, keep,
+		func() (*leafSource[attributesKey], error) { return v.attributesLeaves(ctx, sk) },
+		cb, "attributes_search", fileID, "attributes")
 }

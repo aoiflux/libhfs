@@ -131,21 +131,33 @@ const headerUserDataSize = 128
 // which every node below totalNodes is allocated except free, and a leaf-record
 // count of leafRecords.
 func headerNodeWithMap(old []byte, totalNodes, free, leafRecords uint32) []byte {
-	nodeSize := len(old)
 	hdr := append([]byte(nil), old[btreeNodeDescSize:btreeNodeDescSize+btreeHeaderRecSize]...)
 	binary.BigEndian.PutUint32(hdr[btHdrLeafRecords:], leafRecords)
+	binary.BigEndian.PutUint32(hdr[btHdrTotalNodes:], totalNodes)
+	return headerNodeWithNodeMap(uint16(len(old)), hdr, totalNodes, free)
+}
 
-	const headerNodeRecords = 3
-	mapSize := nodeSize - btreeNodeDescSize - btreeHeaderRecSize - headerUserDataSize -
-		nodeRecordOffsetSize*(headerNodeRecords+1)
+// noFreeNode, as headerNodeWithNodeMap's free, marks every node allocated: no
+// node has the highest number a node map could hold.
+const noFreeNode = ^uint32(0)
+
+// headerNodeRecordCount is the header record, the reserved user-data record
+// and the map record (TN1150, "Header Node").
+const headerNodeRecordCount = 3
+
+// headerNodeWithNodeMap builds a header node as a real volume's is: the header
+// record, the reserved user-data record, and a node map in which every node
+// below totalNodes is allocated except free.
+func headerNodeWithNodeMap(nodeSize uint16, hdrRec []byte, totalNodes, free uint32) []byte {
+	mapSize := int(nodeSize) - btreeNodeDescSize - btreeHeaderRecSize - headerUserDataSize -
+		nodeRecordOffsetSize*(headerNodeRecordCount+1)
 	bitmap := make([]byte, mapSize)
 	for n := range totalNodes {
 		if n != free {
 			bitmap[n/8] |= 1 << (7 - n%8)
 		}
 	}
-	return makeNode(uint16(nodeSize), btreeNodeTypeHead,
-		[][]byte{hdr, make([]byte, headerUserDataSize), bitmap})
+	return makeNode(nodeSize, btreeNodeTypeHead, [][]byte{hdrRec, make([]byte, headerUserDataSize), bitmap})
 }
 
 // ---------------------------------------------------------------------------
@@ -949,44 +961,6 @@ func TestWalkOptionsConcurrentWalksDoNotMix(t *testing.T) {
 	}
 }
 
-// TestLegacyWalksRecordLeafChainLosses covers the anomaly half of HFS-2: the
-// old walks keep their results, but no longer drop part of the leaf chain
-// without leaving a trace on the Volume.
-func TestLegacyWalksRecordLeafChainLosses(t *testing.T) {
-	ref := vtReference(t)
-
-	for _, c := range validTreeDamageCases(t, ref) {
-		if c.finding != "HFS-2" || c.stop == stopBeforeDelivery {
-			continue
-		}
-		t.Run(c.name, func(t *testing.T) {
-			// The old walk has no recovery: it delivers what the chain reaches.
-			recovered := make(map[uint32]bool)
-			for _, l := range c.recovered {
-				recovered[l] = true
-			}
-			want := 0
-			for _, e := range c.delivered(ref, false) {
-				if !recovered[e.leaf] {
-					want++
-				}
-			}
-
-			vol := c.open(t)
-			got := 0
-			if err := vol.WalkCatalog(func(CatalogRecord) error { got++; return nil }); err != nil {
-				t.Fatalf("WalkCatalog returned %v", err)
-			}
-			if got != want {
-				t.Errorf("WalkCatalog delivered %d records, want the %d it always has", got, want)
-			}
-			if !hasAnomaly(vol, anomalyOpCatalogWalk) {
-				t.Errorf("no %q anomaly recorded: %+v", anomalyOpCatalogWalk, vol.Anomalies())
-			}
-		})
-	}
-}
-
 // TestWalkWithOptionsCallbackAndContext pins the conventions the walks share
 // with the rest of the package.
 func TestWalkWithOptionsCallbackAndContext(t *testing.T) {
@@ -1071,7 +1045,22 @@ type walkOracle struct {
 	structural         []int // every byte of every descriptor, offset table, header record and index node
 	leafRecordsAt      int   // the header's leaf-record count
 	headerLo, headerHi int   // the B-tree header record
+	lookups            []oracleLookup
 }
+
+// oracleLookup is a record the lookups are asked for, with the records each
+// lookup reads to find it: by CNID, its thread and itself; by path, the root's
+// thread and every folder record from the root down to it.
+type oracleLookup struct {
+	id     recordIdentity
+	path   string
+	byCNID []oracleRecord
+	byPath []oracleRecord
+}
+
+// oracleLookupSamples is how many records each damaged copy is looked up by,
+// spread from the first to the last: both ends of the catalog and between.
+const oracleLookupSamples = 4
 
 // newWalkOracle reads the layout of a layoutCatalogImage fixture straight from
 // its bytes, so that the oracle does not depend on the parsers under test.
@@ -1140,7 +1129,52 @@ func newWalkOracle(tb testing.TB, img []byte) *walkOracle {
 		tb.Fatalf("healthy fixture walked %d records but its leaves hold %d", i, len(spans))
 	}
 	o.records = spans
+	o.lookups = oracleLookups(tb, vol, spans)
 	return o
+}
+
+// oracleLookups picks the records the lookups are asked for and works out,
+// from the healthy fixture, what each lookup reads to find them.
+func oracleLookups(tb testing.TB, vol *Volume, recs []oracleRecord) []oracleLookup {
+	tb.Helper()
+	paths := make(map[recordIdentity]string)
+	if err := vol.WalkPaths(func(p string, r CatalogRecord) error {
+		paths[identityOf(r)] = p
+		return nil
+	}); err != nil {
+		tb.Fatalf("WalkPaths on the healthy fixture: %v", err)
+	}
+	folders := make(map[uint32]oracleRecord)
+	threads := make(map[uint32]oracleRecord)
+	var entries []oracleRecord
+	for _, r := range recs {
+		switch r.id.Type {
+		case CatalogRecordFolder:
+			folders[r.id.CNID] = r
+			entries = append(entries, r)
+		case CatalogRecordFile:
+			entries = append(entries, r)
+		case CatalogRecordFolderThread, CatalogRecordFileThread:
+			threads[r.id.ThreadCNID] = r
+		}
+	}
+
+	var out []oracleLookup
+	for k := range oracleLookupSamples {
+		r := entries[k*(len(entries)-1)/(oracleLookupSamples-1)]
+		l := oracleLookup{id: r.id, path: paths[r.id], byCNID: []oracleRecord{r, threads[r.id.CNID]}}
+		l.byPath = []oracleRecord{threads[rootFolderCNID], r}
+		for cur := r; cur.id.CNID != rootFolderCNID; {
+			parent, ok := folders[cur.id.ParentCNID]
+			if !ok {
+				tb.Fatalf("healthy fixture: no folder record for CNID %d", cur.id.ParentCNID)
+			}
+			l.byPath = append(l.byPath, parent)
+			cur = parent
+		}
+		out = append(out, l)
+	}
+	return out
 }
 
 func touches(mutated []int, lo, hi int) bool {
@@ -1186,43 +1220,118 @@ func (o *walkOracle) exempt(r oracleRecord, mutated []int) bool {
 	return false
 }
 
-// check walks a damaged copy and returns a description of any broken promise,
-// or "" if none. Lenient walks are run as well, for the panic they must not
-// raise.
+// check walks a damaged copy, and looks records up in it, and returns a
+// description of any broken promise, or "" if none.
 func (o *walkOracle) check(img []byte, mutated []int) string {
+	if msg := o.checkWalks(img, mutated); msg != "" {
+		return msg
+	}
+	return o.checkLookups(img, mutated)
+}
+
+// checkWalks holds the strict walks, in both their forms, to delivering every
+// record the damage did not touch. Lenient walks are run as well, for the
+// panic they must not raise, and because a loss they return rather than hand
+// to OnSkip is one a caller that asked to hear about each was not told about.
+func (o *walkOracle) checkWalks(img []byte, mutated []int) string {
 	vol, err := Open(bytes.NewReader(img))
 	if err != nil {
 		return "" // a volume that does not open has nothing to walk
 	}
 	ctx := context.Background()
 	noop := func(string, SkipLocation, SkipReason, error) error { return nil }
-	_ = vol.WalkPathsWithOptions(ctx, WalkOptions{OnSkip: noop}, func(string, CatalogRecord) error { return nil })
-	_ = vol.WalkCatalogWithOptions(ctx, WalkOptions{OnSkip: noop}, func(CatalogRecord) error { return nil })
+	lenient := WalkOptions{OnSkip: noop}
+	var se *SkipError
+	if err := vol.WalkPathsWithOptions(ctx, lenient, func(string, CatalogRecord) error { return nil }); errors.As(err, &se) {
+		return fmt.Sprintf("lenient paths walk returned a loss instead of reporting it: %v", err)
+	}
+	if err := vol.WalkCatalogWithOptions(ctx, lenient, func(CatalogRecord) error { return nil }); errors.As(err, &se) {
+		return fmt.Sprintf("lenient catalog walk returned a loss instead of reporting it: %v", err)
+	}
 
-	strict := WalkOptions{StopOnReadError: true, OnSkip: noop}
-	got := make(map[recordIdentity]bool)
-	if err := vol.WalkCatalogWithOptions(ctx, strict, func(r CatalogRecord) error {
-		got[identityOf(r)] = true
-		return nil
-	}); err == nil {
+	missing := func(what string, entriesOnly bool, walk func(func(CatalogRecord)) error) string {
+		got := make(map[recordIdentity]bool)
+		if err := walk(func(r CatalogRecord) { got[identityOf(r)] = true }); err != nil {
+			return ""
+		}
 		for _, r := range o.records {
-			if !got[r.id] && !o.exempt(r, mutated) {
-				return fmt.Sprintf("strict catalog walk returned nil without %+v", r.id)
+			isEntry := r.id.Type == CatalogRecordFolder || r.id.Type == CatalogRecordFile
+			if (isEntry || !entriesOnly) && !got[r.id] && !o.exempt(r, mutated) {
+				return fmt.Sprintf("%s returned nil without %+v", what, r.id)
+			}
+		}
+		return ""
+	}
+	strict := WalkOptions{StopOnReadError: true, OnSkip: noop}
+	for _, c := range []struct {
+		what        string
+		entriesOnly bool
+		walk        func(func(CatalogRecord)) error
+	}{
+		{"strict catalog walk", false, func(f func(CatalogRecord)) error {
+			return vol.WalkCatalogWithOptions(ctx, strict, func(r CatalogRecord) error { f(r); return nil })
+		}},
+		{"WalkCatalog", false, func(f func(CatalogRecord)) error {
+			return vol.WalkCatalog(func(r CatalogRecord) error { f(r); return nil })
+		}},
+		{"strict paths walk", true, func(f func(CatalogRecord)) error {
+			return vol.WalkPathsWithOptions(ctx, strict, func(_ string, r CatalogRecord) error { f(r); return nil })
+		}},
+		{"WalkPaths", true, func(f func(CatalogRecord)) error {
+			return vol.WalkPaths(func(_ string, r CatalogRecord) error { f(r); return nil })
+		}},
+	} {
+		if msg := missing(c.what, c.entriesOnly, c.walk); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+// checkLookups holds lookups to never calling a record absent that is still on
+// the volume: each sampled record whose own bytes, and those of the records a
+// lookup reads to find it, were not touched is found, or the lookup fails with
+// an error that is not ErrNotFound.
+func (o *walkOracle) checkLookups(img []byte, mutated []int) string {
+	vol, err := Open(bytes.NewReader(img))
+	if err != nil {
+		return ""
+	}
+	for _, l := range o.lookups {
+		if !o.exemptAny(l.byCNID, mutated) {
+			rec, err := vol.OpenCNID(l.id.CNID)
+			if msg := lookupBroken(fmt.Sprintf("OpenCNID(%d)", l.id.CNID), rec, err, l.id); msg != "" {
+				return msg
+			}
+		}
+		if !o.exemptAny(l.byPath, mutated) {
+			rec, err := vol.OpenPath(l.path)
+			if msg := lookupBroken(fmt.Sprintf("OpenPath(%q)", l.path), rec, err, l.id); msg != "" {
+				return msg
 			}
 		}
 	}
+	return ""
+}
 
-	got = make(map[recordIdentity]bool)
-	if err := vol.WalkPathsWithOptions(ctx, strict, func(_ string, r CatalogRecord) error {
-		got[identityOf(r)] = true
-		return nil
-	}); err == nil {
-		for _, r := range o.records {
-			isEntry := r.id.Type == CatalogRecordFolder || r.id.Type == CatalogRecordFile
-			if isEntry && !got[r.id] && !o.exempt(r, mutated) {
-				return fmt.Sprintf("strict paths walk returned nil without %+v", r.id)
-			}
+func (o *walkOracle) exemptAny(recs []oracleRecord, mutated []int) bool {
+	for _, r := range recs {
+		if o.exempt(r, mutated) {
+			return true
 		}
+	}
+	return false
+}
+
+// lookupBroken describes a lookup that called a record absent, or found
+// another in its place, or returns "". An error a caller would take for
+// ErrNotFound counts as absent, whatever else it is.
+func lookupBroken(what string, rec CatalogRecord, err error, want recordIdentity) string {
+	switch {
+	case err == nil && identityOf(rec) != want:
+		return fmt.Sprintf("%s returned %+v, want %+v", what, identityOf(rec), want)
+	case errors.Is(err, ErrNotFound):
+		return fmt.Sprintf("%s called a record on the volume absent: %v", what, err)
 	}
 	return ""
 }

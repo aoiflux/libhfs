@@ -70,17 +70,18 @@ func TestInflateZlibRoundTrip(t *testing.T) {
 }
 
 // A stream claiming to expand enormously must be bounded rather than allowed to
-// exhaust memory.
+// exhaust memory, and expanding past the bound is damage, not a file to cut
+// down to size.
 func TestInflateZlibBoundsOutput(t *testing.T) {
 	payload := bytes.Repeat([]byte{0}, 1<<20)
 	compressed := zlibCompress(t, payload)
 
 	got, err := inflateZlib(compressed, 4096)
-	if err != nil {
-		t.Fatalf("inflateZlib: %v", err)
+	if err == nil {
+		t.Fatalf("inflateZlib returned %d bytes of a stream that expands past its 4096-byte bound", len(got))
 	}
-	if len(got) > 4096 {
-		t.Errorf("returned %d bytes despite a 4096-byte bound", len(got))
+	if !IsCorrupt(err) {
+		t.Errorf("inflateZlib = %v, want an error IsCorrupt accepts", err)
 	}
 }
 
@@ -394,11 +395,10 @@ func buildDecmpfsResourceForkEnc(t testing.TB, payload []byte, dataOffset int, e
 // TestDecmpfsResourceForkHonoursDataOffset pins the one field of the
 // resource-fork header the decoder reads.
 //
-// Every other fixture puts the resource data at the conventional 0x100, which
-// is also the offset the decoder falls back to when the header word is
-// unusable. Those fixtures therefore pass whether that word is read correctly,
-// read from the wrong bytes, or ignored altogether — moving the data elsewhere
-// is what makes reading it observable.
+// Every other fixture puts the resource data at the conventional 0x100. Those
+// fixtures therefore pass whether that word is read correctly or ignored in
+// favour of 0x100 — moving the data elsewhere is what makes reading it
+// observable.
 func TestDecmpfsResourceForkHonoursDataOffset(t *testing.T) {
 	payload := bytes.Repeat([]byte("resource fork payload; "), 400)
 	const dataOffset = 0x180

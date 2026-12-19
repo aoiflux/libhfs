@@ -1,6 +1,9 @@
 package libhfs
 
-import "fmt"
+import (
+	"fmt"
+	"unicode/utf16"
+)
 
 func parseBTreeNodeDescriptor(node []byte) (BTreeNodeDescriptor, error) {
 	if len(node) < btreeNodeDescSize {
@@ -218,12 +221,13 @@ func parseNodeRecordOffsets(node []byte, numRecords uint16) ([]uint16, error) {
 	return offs, nil
 }
 
+// NameString decodes the key's name. HFS+ stores names in UTF-16, where a
+// character outside the Basic Multilingual Plane, such as an emoji, takes two
+// code units; decoding them one at a time turned each such character into two
+// U+FFFD. A lone surrogate, which no valid name holds, still decodes to
+// U+FFFD, so damage stays visible in the name.
 func (k CatalogKey) NameString() string {
-	r := make([]rune, 0, len(k.NameUTF16))
-	for _, u := range k.NameUTF16 {
-		r = append(r, rune(u))
-	}
-	return string(r)
+	return string(utf16.Decode(k.NameUTF16))
 }
 
 func (k ExtentsKey) String() string {

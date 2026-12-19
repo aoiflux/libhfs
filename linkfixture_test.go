@@ -106,6 +106,13 @@ func buildLinkFileRecord(cnid, finderType, finderCreator uint32, mode uint16, sp
 // by its file mode alone.
 func buildLinkImage(tb testing.TB) []byte {
 	tb.Helper()
+	return buildLinkImageWith(tb, nil)
+}
+
+// buildLinkImageWith is buildLinkImage with its catalog leaf records, key and
+// record each, passed through edit before they are packed into the one leaf.
+func buildLinkImageWith(tb testing.TB, edit func(recs [][]byte) [][]byte) []byte {
+	tb.Helper()
 
 	inode := lnkInodePayload()
 	if len(inode) > int(lnkBlockSize) {
@@ -164,6 +171,9 @@ func buildLinkImage(tb testing.TB) []byte {
 			buildThreadRecord(catalogRecordFileThread, rootFolderCNID, lnkSymName)...),
 		append(buildCatalogKey(lnkModeSymCNID, ""),
 			buildThreadRecord(catalogRecordFileThread, rootFolderCNID, lnkModeSymName)...),
+	}
+	if edit != nil {
+		catRecords = edit(catRecords)
 	}
 
 	writeNode := func(num uint32, node []byte) {
@@ -662,9 +672,9 @@ func TestHardLinkFallsBackToCNIDLookup(t *testing.T) {
 
 	// The premise: the name lookup really must fail here, or this test is just
 	// the previous one again.
-	if _, ok := vol.findInodeByName(colInodeCNID, LinkHardFile); ok {
-		t.Fatalf("an iNode%d record was found; the fallback is not what resolved this",
-			colInodeCNID)
+	if _, ok, err := vol.findInodeByName(colInodeCNID, LinkHardFile); err != nil || ok {
+		t.Fatalf("an iNode%d record was found, or the search failed (%v); the fallback is not what resolved this",
+			colInodeCNID, err)
 	}
 
 	f, err := vol.OpenFileByCNID(colStubCNID)
@@ -688,15 +698,15 @@ func TestHardLinkWithoutPrivateDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, ok := vol.privateDirCNID(storeFileLinks); !ok {
-		t.Skip("fixture has no private directory; nothing to contrast")
+	if _, ok, err := vol.privateDirCNID(storeFileLinks); err != nil || !ok {
+		t.Skipf("fixture has no private directory (%v); nothing to contrast", err)
 	}
 
 	// Confirm the cache returns a stable answer rather than rescanning to a
 	// different one, since every hard link on a volume goes through it.
-	first, ok1 := vol.privateDirCNID(storeFileLinks)
-	second, ok2 := vol.privateDirCNID(storeFileLinks)
-	if first != second || ok1 != ok2 {
-		t.Errorf("privateDirCNID returned (%d,%v) then (%d,%v)", first, ok1, second, ok2)
+	first, ok1, err1 := vol.privateDirCNID(storeFileLinks)
+	second, ok2, err2 := vol.privateDirCNID(storeFileLinks)
+	if first != second || ok1 != ok2 || err1 != nil || err2 != nil {
+		t.Errorf("privateDirCNID returned (%d,%v,%v) then (%d,%v,%v)", first, ok1, err1, second, ok2, err2)
 	}
 }

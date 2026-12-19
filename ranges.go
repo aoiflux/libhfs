@@ -160,6 +160,9 @@ func (v *Volume) ExtentRanges(exts []ExtentDescriptor, logicalSize int64) ([]Byt
 // resource fork, and its data fork is genuinely empty on disk, so this returns
 // no ranges while [Volume.OpenFileByCNID] returns the decompressed contents —
 // check [CatalogRecord.Compressed] before reading anything into that.
+//
+// A fork whose extents hold fewer bytes than its logical size is reported as
+// [ErrMissingExtent], not as ranges that stop short of the file's end.
 func (v *Volume) DataForkRanges(cnid uint32) ([]ByteRange, error) {
 	return v.forkRanges(cnid, false)
 }
@@ -196,7 +199,30 @@ func (v *Volume) forkRanges(cnid uint32, resource bool) ([]ByteRange, error) {
 	if fork.LogicalSize > 1<<62 {
 		return nil, &ParseError{Op: "fork_ranges", Offset: int64(cnid), Err: ErrCorrupt}
 	}
+	// A compressed file's hydrated data-fork size is its decompressed size,
+	// which no extent holds by design.
+	if !(rec.Compressed && !resource) {
+		if err := v.checkExtentsHold(exts, fork.LogicalSize, "fork_ranges", cnid); err != nil {
+			return nil, err
+		}
+	}
 	return v.ExtentRanges(exts, int64(fork.LogicalSize))
+}
+
+// checkExtentsHold reports [ErrMissingExtent] when exts hold fewer bytes than
+// size. A live fork's extents hold at least its logical size, so ranges that
+// stop short would leave the rest of its data unaccounted for. [ExtentRanges]
+// itself clamps instead, for the recovered records that routinely declare more
+// than their extents cover.
+func (v *Volume) checkExtentsHold(exts []ExtentDescriptor, size uint64, op string, cnid uint32) error {
+	var blocks uint64
+	for _, e := range exts {
+		blocks += uint64(e.BlockCount)
+	}
+	if blocks*uint64(v.header.BlockSize) < size {
+		return &ParseError{Op: op, Offset: int64(cnid), Err: ErrMissingExtent}
+	}
+	return nil
 }
 
 // XAttrRanges returns the image byte ranges holding an extended attribute's
@@ -214,7 +240,8 @@ func (v *Volume) forkRanges(cnid uint32, resource bool) ([]ByteRange, error) {
 // also does not trim them against a block total, because an attribute record
 // records no such total: an attribute whose extents describe more space than its
 // size needs reports a final range with a Length of zero and the whole span as
-// Slack, which is the honest reading of what is on disk.
+// Slack, which is the honest reading of what is on disk. Extents that hold less
+// than the attribute's size are reported as [ErrMissingExtent].
 //
 // For an [XAttr] already in hand, this is
 // v.ExtentRanges(a.Extents, int64(a.Size)).
@@ -223,11 +250,14 @@ func (v *Volume) XAttrRanges(cnid uint32, name string) ([]ByteRange, error) {
 	if err != nil {
 		return nil, err
 	}
-	if attr.Storage != XAttrFork || len(attr.Extents) == 0 {
+	if attr.Storage != XAttrFork {
 		return nil, nil
 	}
 	if attr.Size > 1<<62 {
 		return nil, &ParseError{Op: "xattr_ranges", Offset: int64(cnid), Err: ErrCorrupt}
+	}
+	if err := v.checkExtentsHold(attr.Extents, attr.Size, "xattr_ranges", cnid); err != nil {
+		return nil, err
 	}
 	return v.ExtentRanges(attr.Extents, int64(attr.Size))
 }

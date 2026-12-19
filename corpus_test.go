@@ -165,6 +165,140 @@ func TestCorpusWalkWithOptionsMatchesLegacy(t *testing.T) {
 	t.Logf("%d paths and %d catalog records, identical in both modes", len(wantPaths), len(wantCatalog))
 }
 
+// TestCorpusEveryOptionsFormSkipsNothing holds the directory, attribute and
+// carving walks and the report to the rule the catalog walks are held to
+// above. On a volume the OS wrote, the form without options, the strict form
+// and the lenient form agree, and none of them has anything to report. A check
+// that fires here is wrong, and on a damaged volume it would cost the caller
+// data it could have had.
+func TestCorpusEveryOptionsFormSkipsNothing(t *testing.T) {
+	vol, cleanup := corpusVolume(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	var skips []string
+	listen := func(strict bool) WalkOptions {
+		skips = skips[:0]
+		return WalkOptions{
+			StopOnReadError: strict,
+			OnSkip: func(path string, at SkipLocation, reason SkipReason, err error) error {
+				skips = append(skips, fmt.Sprintf("%s at %+v (%q): %v", reason, at, path, err))
+				return nil
+			},
+		}
+	}
+
+	t.Run("directories", func(t *testing.T) {
+		var dirs []uint32
+		if err := vol.WalkCatalog(func(r CatalogRecord) error {
+			if r.Type == CatalogRecordFolder {
+				dirs = append(dirs, r.CNID)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WalkCatalog: %v", err)
+		}
+		if len(dirs) == 0 {
+			t.Fatal("no folders found; the test proved nothing")
+		}
+		var entries int
+		for _, cnid := range dirs {
+			var want []DirEntry
+			if err := vol.WalkDirCNID(cnid, func(e DirEntry) error {
+				want = append(want, e)
+				return nil
+			}); err != nil {
+				t.Fatalf("WalkDirCNID(%d): %v", cnid, err)
+			}
+			entries += len(want)
+			for _, strict := range []bool{true, false} {
+				var got []DirEntry
+				err := vol.WalkDirCNIDWithOptions(ctx, cnid, listen(strict), func(e DirEntry) error {
+					got = append(got, e)
+					return nil
+				})
+				if err != nil || len(skips) != 0 {
+					t.Fatalf("directory %d (strict %v) returned %v with skips %v", cnid, strict, err, skips)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("directory %d (strict %v) listed %d entries, WalkDirCNID %d, or they differ",
+						cnid, strict, len(got), len(want))
+				}
+			}
+		}
+		t.Logf("%d directories, %d entries, identical in every form", len(dirs), entries)
+	})
+
+	t.Run("attributes", func(t *testing.T) {
+		var want []XAttr
+		if err := vol.WalkXAttrs(func(x XAttr) error {
+			want = append(want, x)
+			return nil
+		}); err != nil {
+			t.Fatalf("WalkXAttrs: %v", err)
+		}
+		for _, strict := range []bool{true, false} {
+			var got []XAttr
+			err := vol.WalkXAttrsWithOptions(ctx, listen(strict), func(x XAttr) error {
+				got = append(got, x)
+				return nil
+			})
+			if err != nil || len(skips) != 0 {
+				t.Fatalf("attributes walk (strict %v) returned %v with skips %v", strict, err, skips)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("attributes walk (strict %v) delivered %d, WalkXAttrs %d, or they differ",
+					strict, len(got), len(want))
+			}
+		}
+		t.Logf("%d attributes, identical in every form", len(want))
+	})
+
+	t.Run("carving", func(t *testing.T) {
+		everySource := RecoveryOptions{
+			ScanNodeSlack:      true,
+			ScanFreeNodes:      true,
+			ScanUnallocated:    true,
+			IncludeStaleCopies: true,
+		}
+		want, err := vol.RecoverDeletedContext(ctx, &everySource)
+		if err != nil {
+			t.Fatalf("RecoverDeleted: %v", err)
+		}
+		for _, strict := range []bool{true, false} {
+			walk := listen(strict)
+			opts := everySource
+			opts.StopOnReadError, opts.OnSkip = walk.StopOnReadError, walk.OnSkip
+			got, err := vol.RecoverDeletedContext(ctx, &opts)
+			if err != nil || len(skips) != 0 {
+				t.Fatalf("carving (strict %v) returned %v with skips %v", strict, err, skips)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("carving (strict %v) recovered %d records, the form without a listener %d, or they differ",
+					strict, len(got), len(want))
+			}
+		}
+		t.Logf("%d records recovered from every source, identical in every form", len(want))
+	})
+
+	t.Run("report", func(t *testing.T) {
+		rep, err := vol.ReportContext(ctx, &ReportOptions{IncludeFiles: true, MaxFiles: -1})
+		if err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+		if len(rep.Skips) != 0 {
+			t.Fatalf("report lists %d skips on a healthy volume: %+v", len(rep.Skips), rep.Skips)
+		}
+		t.Logf("%d files listed, no skips", len(rep.Files))
+	})
+
+	// The forms without a listener note tolerable faults on the volume instead,
+	// and keyed descent notes each time it gave up. Neither may happen here.
+	if n := vol.AnomalyCount(); n != 0 {
+		t.Errorf("%d anomalies on a healthy volume: %+v", n, vol.Anomalies())
+	}
+}
+
 // The volume header's own file and folder counts are an independent check on
 // the walker. They disagreed while node free space was being returned as live
 // records, which is exactly the kind of error a synthetic fixture — whose free
@@ -388,6 +522,13 @@ func TestCorpusKeyedMatchesLinear(t *testing.T) {
 	// exhaustive walk, which is the only thing this test exists to do.
 	if threadless > 0 && dirsCompared == 0 {
 		t.Fatal("every comparison was excused as a threadless file; the test proved nothing")
+	}
+	// Agreement alone would also hold if descent had given up and read the
+	// whole tree. It must not have: descent checks the links, heights and
+	// counts of the nodes it reads, and on a volume the OS wrote every one of
+	// those checks has to pass, or every lookup pays for a full read.
+	if n := vol.AnomalyCount(); n != 0 {
+		t.Errorf("%d anomalies after keyed lookups of every record on a healthy volume: %+v", n, vol.Anomalies())
 	}
 }
 

@@ -137,7 +137,11 @@ func buildExtentsOverflowTestImage(t *testing.T, includeOverflow bool) []byte {
 	writeCatalogNode(1, makeNode(nodeSize, btreeNodeTypeIdx, [][]byte{idxRec1, idxRec2}))
 	leafRoot := append(buildCatalogKey(rootFolderCNID, ""), buildFolderRecord(rootFolderCNID, 2)...)
 	leafEtc := append(buildCatalogKey(rootFolderCNID, "etc"), buildFolderRecord(100, 1)...)
-	writeCatalogNode(2, makeNode(nodeSize, btreeNodeTypeLeaf, [][]byte{leafRoot, leafEtc}))
+	// The chain must reach every leaf the index names, or a full catalog read
+	// rightly reports the break.
+	leaf2 := makeNode(nodeSize, btreeNodeTypeLeaf, [][]byte{leafRoot, leafEtc})
+	setForwardLink(leaf2, 3)
+	writeCatalogNode(2, leaf2)
 	leafHosts := append(buildCatalogKey(100, "hosts"), buildFileRecordWithFork(101, 4104, 50, 1, 3)...)
 	writeCatalogNode(3, makeNode(nodeSize, btreeNodeTypeLeaf, [][]byte{leafHosts}))
 
@@ -147,8 +151,21 @@ func buildExtentsOverflowTestImage(t *testing.T, includeOverflow bool) []byte {
 		copy(img[off:off+int(nodeSize)], node)
 	}
 
-	extHeader := makeNode(nodeSize, btreeNodeTypeHead, [][]byte{buildBTreeHeaderRecordBytes(nodeSize, 3, 1)})
-	writeExtentsNode(0, extHeader)
+	// The header describes the tree below it, as a real volume's does: keyed
+	// search checks that a chain ends at the header's last leaf.
+	extHdrRec := buildBTreeHeaderRecordBytes(nodeSize, 3, 1)
+	if includeOverflow {
+		// One index node over one leaf, which is both the first and the last.
+		binary.BigEndian.PutUint32(extHdrRec[btHdrFirstLeafNode:], 2)
+		binary.BigEndian.PutUint32(extHdrRec[btHdrLastLeafNode:], 2)
+	} else {
+		// A root leaf with no records: a tree whose records were all removed.
+		binary.BigEndian.PutUint16(extHdrRec[btHdrDepth:], 1)
+		binary.BigEndian.PutUint32(extHdrRec[btHdrFirstLeafNode:], 1)
+		binary.BigEndian.PutUint32(extHdrRec[btHdrLastLeafNode:], 1)
+		binary.BigEndian.PutUint32(extHdrRec[btHdrLeafRecords:], 0)
+	}
+	writeExtentsNode(0, makeNode(nodeSize, btreeNodeTypeHead, [][]byte{extHdrRec}))
 	if includeOverflow {
 		idxKey := append(buildExtentsKey(101, extentKeyTypeData, 1), u32be(2)...)
 		writeExtentsNode(1, makeNode(nodeSize, btreeNodeTypeIdx, [][]byte{idxKey}))
@@ -190,7 +207,9 @@ func buildExtentsPayload(exts []ExtentDescriptor) []byte {
 }
 
 func buildFileRecordWithFork(cnid uint32, logicalSize uint64, startBlock uint32, firstLen uint32, totalBlocks uint32) []byte {
-	r := make([]byte, 244)
+	// A whole HFSPlusCatalogFile: a shorter record has lost its resource fork,
+	// and the decoder rejects it.
+	r := make([]byte, 248)
 	binary.BigEndian.PutUint16(r[0:2], catalogRecordFile)
 	binary.BigEndian.PutUint32(r[8:12], cnid)
 

@@ -3,6 +3,7 @@ package libhfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -84,8 +85,10 @@ func decodeCatalogRecord(key CatalogKey, payload []byte) (CatalogRecord, error) 
 		rec.Link = classifyLink(rec.FinderType, rec.FinderCreator, rec.Perms.FileMode, be16(payload[catFlags:catFlags+2]), true)
 		return rec, nil
 	case catalogRecordFile:
-		if len(payload) < catFolderRecordSize {
-			return CatalogRecord{}, &ParseError{Op: "decode_catalog_record", Offset: 0, Err: ErrCorrupt}
+		// Shorter than HFSPlusCatalogFile means a fork was cut off, and decoding
+		// it as zero would describe an empty fork the volume does not hold.
+		if len(payload) < catFileRecordSize {
+			return CatalogRecord{}, &ParseError{Op: "decode_catalog_record", Offset: int64(len(payload)), Err: ErrCorrupt}
 		}
 		rec.CNID = be32(payload[catNodeID : catNodeID+4])
 		rec.Times = decodeCatalogTimesHFSPlus(payload)
@@ -101,12 +104,8 @@ func decodeCatalogRecord(key CatalogKey, payload []byte) (CatalogRecord, error) 
 			// hl_linkReference for a file link and ca_linkref for either.
 			rec.LinkTarget = rec.Perms.Special
 		}
-		if len(payload) >= catRsrcFork {
-			rec.DataFork = parseForkData(payload[catDataFork:catRsrcFork])
-		}
-		if len(payload) >= catFileRecordSize {
-			rec.RsrcFork = parseForkData(payload[catRsrcFork:catFileRecordSize])
-		}
+		rec.DataFork = parseForkData(payload[catDataFork:catRsrcFork])
+		rec.RsrcFork = parseForkData(payload[catRsrcFork:catFileRecordSize])
 		return rec, nil
 	case catalogRecordFolderThread, catalogRecordFileThread:
 		if len(payload) < threadHeaderSize {
@@ -246,39 +245,20 @@ func (v *Volume) WalkCatalogContext(ctx context.Context, cb func(CatalogRecord) 
 	if cb == nil {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return v.WalkCatalog(func(r CatalogRecord) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return cb(r)
-	})
+	return v.WalkCatalogWithOptions(ctx, WalkOptions{}, cb)
 }
 
 // WalkCatalog calls cb for every record in the catalog, thread records
 // included, in B-tree key order.
 //
-// On a damaged catalog it steps over what it cannot read as
-// [Volume.WalkPaths] does: it records each kind of fault through
-// [Volume.Anomalies] and returns nil, unless a leaf cannot be read at all.
-// [Volume.WalkCatalogWithOptions] is the form that reports every loss, or
-// refuses the volume.
+// On a damaged catalog it stops at the first thing it cannot read and returns
+// a [*SkipError], as [Volume.WalkPaths] does. It is
+// [Volume.WalkCatalogWithOptions] with zero options.
 func (v *Volume) WalkCatalog(cb func(CatalogRecord) error) error {
 	if cb == nil {
 		return nil
 	}
-	// Use the leaf-chain path for sequential full scans: faster than tree recursion.
-	err := v.walkCatalogLeafChain(func(key CatalogKey, payload []byte) error {
-		r, err := v.decodeCatalogRecord(key, payload)
-		if err != nil {
-			v.noteDecodeFailure("catalog_decode", key.ParentCNID)
-			return nil
-		}
-		return cb(r)
-	})
-	return endWalk(err)
+	return v.WalkCatalogWithOptions(context.Background(), WalkOptions{}, cb)
 }
 
 func (v *Volume) OpenCNID(cnid uint32) (CatalogRecord, error) {
@@ -289,6 +269,12 @@ func (v *Volume) OpenCNID(cnid uint32) (CatalogRecord, error) {
 	return v.hydrateCatalogRecord(rec)
 }
 
+// lookupCNIDRaw finds the catalog record for a CNID without resolving it.
+//
+// [ErrNotFound] means a search that read everything the record could have been
+// in, and did not find it. A search that met a fault where the record could
+// have been returns that fault as a [*SkipError] instead: the record is not
+// proven absent, and reporting it absent would turn damage into a deletion.
 func (v *Volume) lookupCNIDRaw(cnid uint32) (CatalogRecord, error) {
 	if v == nil {
 		return CatalogRecord{}, &ParseError{Op: "open_cnid", Offset: int64(cnid), Err: ErrCorrupt}
@@ -299,124 +285,171 @@ func (v *Volume) lookupCNIDRaw(cnid uint32) (CatalogRecord, error) {
 
 	// Preferred path: resolve the thread record to learn the parent, then scan
 	// only that parent's children. Two keyed descents instead of a full scan.
+	var threadErr error
 	if v.supportsKeyedSearch() {
-		if rec, err := v.lookupCNIDViaThread(cnid); err == nil {
+		rec, err := v.lookupCNIDViaThread(cnid)
+		if err == nil {
 			v.cacheStore(cnid, rec)
 			return rec, nil
 		}
+		threadErr = err
 	}
 
 	rec, err := v.lookupCNIDLinear(cnid)
 	if err != nil {
+		// The thread's fault names the record's own neighbourhood, where the
+		// full scan's first fault can be anywhere in the catalog.
+		if threadErr != nil && !errors.Is(threadErr, ErrNotFound) {
+			return CatalogRecord{}, threadErr
+		}
 		return CatalogRecord{}, err
 	}
 	v.cacheStore(cnid, rec)
 	return rec, nil
 }
 
+// catalogKeyName decodes a key's name the way the record's own decoder would.
+func (v *Volume) catalogKeyName(k CatalogKey) string {
+	if v.kind == KindHFS {
+		return v.decodeHFSName(k.NameBytes)
+	}
+	return k.NameString()
+}
+
+// decodeLeafRecord decodes one record a lookup or listing met. A record that
+// does not decode is reported to sk at its own location, and ok is false.
+func (v *Volume) decodeLeafRecord(sk *skipper, path string, ref recordRef, key CatalogKey, payload []byte) (rec CatalogRecord, ok bool, err error) {
+	rec, err = v.decodeCatalogRecord(key, payload)
+	if err == nil {
+		return rec, true, nil
+	}
+	at := SkipLocation{Node: ref.node, Record: ref.slot, Name: v.catalogKeyName(key),
+		ParentLow: key.ParentCNID, ParentHigh: key.ParentCNID}
+	return CatalogRecord{}, false, sk.skip(path, at, SkipDecodeError, err)
+}
+
+// claims gathers the records a lookup found answering to what it looks for.
+//
+// A lookup takes its record only from a search that read all it needed to and
+// found exactly one. A key, or a CNID field, is unique only while it is whole:
+// a record damaged into another's name or CNID answers to it as well as that
+// record does, and from the two alone which is the record cannot be told.
+// Lookups took the first that answered, and so returned such a record in the
+// target's place. The placeholder rule that once chose between two answers by
+// their data forks went with it: it guessed where there is nothing to know.
+type claims struct {
+	what  string // what was looked for, as the error naming two answers says it
+	found []claim
+}
+
+type claim struct {
+	rec CatalogRecord
+	ref recordRef
+}
+
+// claimsToRefuse is how many answers prove a lookup ambiguous.
+const claimsToRefuse = 2
+
+// errTwoAnswers is the cause of a lookup that found two records answering to
+// one name or CNID. A walk whose path climb meets it reports bad-record: a
+// record that cannot be used because another holds its key, which is neither
+// a node that could not be read nor an orphan.
+var errTwoAnswers = fmt.Errorf("%w: two records answer to one key", ErrCorrupt)
+
+func (c *claims) add(rec CatalogRecord, ref recordRef) {
+	if len(c.found) < claimsToRefuse {
+		c.found = append(c.found, claim{rec: rec, ref: ref})
+	}
+}
+
+// none reports whether the search was whole and nothing answered.
+func (c *claims) none(sk *skipper) bool {
+	return len(c.found) == 0 && sk.first == nil
+}
+
+// sole is the one record that answered, or why there is not one: two that
+// answered, as an error wrapping [ErrCorrupt] that says where both are; a loss
+// sk kept, which could have been the record or a second answer to it; or
+// [ErrNotFound] after a whole search that found none.
+func (c *claims) sole(sk *skipper) (CatalogRecord, error) {
+	switch {
+	case len(c.found) >= claimsToRefuse:
+		a, b := c.found[0].ref, c.found[1].ref
+		return CatalogRecord{}, fmt.Errorf("libhfs: catalog node %d record %d and node %d record %d both answer to %s: %w",
+			a.node, a.slot, b.node, b.slot, c.what, errTwoAnswers)
+	case sk.first != nil:
+		return CatalogRecord{}, sk.first
+	case len(c.found) == 1:
+		return c.found[0].rec, nil
+	}
+	return CatalogRecord{}, ErrNotFound
+}
+
+// isFileOrFolder reports whether a record is one a path or CNID can name.
+func isFileOrFolder(r CatalogRecord) bool {
+	return r.Type == CatalogRecordFolder || r.Type == CatalogRecordFile
+}
+
 // lookupCNIDViaThread resolves a CNID through its thread record. Volumes
 // written by macOS always carry thread records for both files and folders;
 // when one is missing or damaged the caller falls back to a linear scan.
+//
+// The thread names the record's key, so the record is the one filed under
+// that name in that parent that carries the CNID. A sibling whose CNID field
+// was damaged into this one claims the CNID but is not what the thread names.
 func (v *Volume) lookupCNIDViaThread(cnid uint32) (CatalogRecord, error) {
 	thr, err := v.findThreadRecord(cnid)
 	if err != nil {
 		return CatalogRecord{}, err
 	}
 
-	var out CatalogRecord
-	var found bool
-	var lastCandidate CatalogRecord
-	var lastCandidateFound bool
-
-	err = v.walkCatalogChildren(thr.ParentCNID, func(key CatalogKey, payload []byte) error {
-		r, err := v.decodeCatalogRecord(key, payload)
-		if err != nil {
-			v.noteDecodeFailure("catalog_decode", key.ParentCNID)
+	named := func(name string) bool { return name == thr.Name }
+	sk := newLookupSkipper(v, keyedRelevance(thr.ParentCNID, named))
+	c := claims{what: fmt.Sprintf("CNID %d", cnid)}
+	err = v.walkCatalogChildren(context.Background(), thr.ParentCNID, sk, func(ref recordRef, key CatalogKey, payload []byte) error {
+		if !named(v.catalogKeyName(key)) {
 			return nil
 		}
-		if r.CNID != cnid {
-			return nil
+		r, ok, err := v.decodeLeafRecord(sk, "", ref, key, payload)
+		if ok && r.CNID == cnid && isFileOrFolder(r) {
+			c.add(r, ref)
 		}
-		if r.Type != CatalogRecordFolder && r.Type != CatalogRecordFile {
-			return nil
-		}
-		if v.isPlaceholderRecord(r) {
-			if !lastCandidateFound {
-				lastCandidate, lastCandidateFound = r, true
-			}
-			return nil
-		}
-		out = r
-		found = true
-		return ErrStopWalk
+		return err
 	})
-	if err != nil && !errors.Is(err, ErrStopWalk) {
+	if err != nil {
 		return CatalogRecord{}, err
 	}
-	if found {
-		return out, nil
-	}
-	if lastCandidateFound {
-		return lastCandidate, nil
-	}
-	return CatalogRecord{}, ErrNotFound
+	return c.sole(sk)
 }
 
-// isPlaceholderRecord reports whether a file record looks like an empty
-// placeholder that a real record with the same identity should win over.
-//
-// The heuristic keys off record contents rather than B-tree key order, so a
-// genuinely empty file whose CNID also appears in a stale record can resolve
-// unpredictably. It predates keyed descent and is preserved unchanged because
-// altering it would change which record a duplicate CNID resolves to — a
-// visible behaviour change that belongs in its own commit, not smuggled in
-// alongside a performance rewrite. Re-deriving it from key order is the fix.
-func (v *Volume) isPlaceholderRecord(r CatalogRecord) bool {
-	return v.kind != KindHFS &&
-		r.Type == CatalogRecordFile &&
-		r.DataFork.LogicalSize == 0 &&
-		r.DataFork.TotalBlocks == 0
-}
-
+// lookupCNIDLinear scans the whole catalog for a CNID. The key does not carry
+// a record's own CNID, so any record anywhere that could not be read could
+// have been this one, or a second claim to it: every loss counts, and the scan
+// goes on past the first record that claims the CNID.
 func (v *Volume) lookupCNIDLinear(cnid uint32) (CatalogRecord, error) {
-	var out CatalogRecord
-	var found bool
-	var lastCandidate CatalogRecord
-	var lastCandidateFound bool
-
-	err := v.walkCatalogBTree(func(key CatalogKey, payload []byte) error {
-		r, err := v.decodeCatalogRecord(key, payload)
-		if err != nil {
-			v.noteDecodeFailure("catalog_decode", key.ParentCNID)
-			return nil
-		}
-		if r.CNID == cnid {
-			// Skip empty file records that appear to be placeholders (but not hard-links)
-			if v.kind != KindHFS && r.Type == CatalogRecordFile && r.DataFork.LogicalSize == 0 && r.DataFork.TotalBlocks == 0 {
-				// This might be a placeholder; keep looking for a non-empty record with the same CNID
-				if !lastCandidateFound {
-					lastCandidate = r
-					lastCandidateFound = true
-				}
-				return nil // Continue searching
+	sk := newLookupSkipper(v, nil)
+	src, err := v.catalogLeaves(context.Background(), sk)
+	if err != nil {
+		return CatalogRecord{}, err
+	}
+	c := claims{what: fmt.Sprintf("CNID %d", cnid)}
+	err = src.run(func(n uint32, recs []leafRecord[CatalogKey]) error {
+		for _, e := range recs {
+			ref := recordRef{node: n, slot: e.slot}
+			r, ok, err := v.decodeLeafRecord(sk, "", ref, e.key, e.payload)
+			if err != nil {
+				return err
 			}
-			out = r
-			found = true
-			return ErrStopWalk
+			if ok && r.CNID == cnid && isFileOrFolder(r) {
+				c.add(r, ref)
+			}
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, ErrStopWalk) {
+	if err != nil {
 		return CatalogRecord{}, err
 	}
-	if found {
-		return out, nil
-	}
-	if lastCandidateFound {
-		// Fall back to the placeholder we found if no real record exists
-		return lastCandidate, nil
-	}
-	return CatalogRecord{}, ErrNotFound
+	return c.sole(sk)
 }
 
 // resolveHardLinkRecord replaces a hard-link stub with the inode it names.
@@ -480,10 +513,16 @@ func (v *Volume) resolveHardLinkRecord(rec CatalogRecord) (CatalogRecord, error)
 // to whatever unrelated record happens to hold that CNID, or to nothing.
 //
 // So the name lookup is authoritative and the CNID is the fallback, which also
-// keeps volumes whose private directory is missing or damaged working exactly
-// as they did before.
+// keeps volumes whose private directory is missing working as they did before.
+// The fallback is for a name that is cleanly absent only. A private directory
+// that could not be searched returns its fault: resolving by CNID then could
+// report an unrelated record's content under the link's name.
 func (v *Volume) lookupHardLinkInode(iNodeNum uint32, kind LinkKind) (CatalogRecord, error) {
-	if rec, ok := v.findInodeByName(iNodeNum, kind); ok {
+	rec, ok, err := v.findInodeByName(iNodeNum, kind)
+	if err != nil {
+		return CatalogRecord{}, err
+	}
+	if ok {
 		return rec, nil
 	}
 	return v.lookupCNIDRaw(iNodeNum)
@@ -509,7 +548,10 @@ func (v *Volume) lookupHardLinkInode(iNodeNum uint32, kind LinkKind) (CatalogRec
 // A directory inode is a folder record and a file inode is a file record, so
 // the record type is checked as well: a name match of the wrong type is a
 // collision, not the target.
-func (v *Volume) findInodeByName(iNodeNum uint32, kind LinkKind) (CatalogRecord, bool) {
+//
+// ok false with a nil error means the name is cleanly absent, or there is no
+// private directory to look in.
+func (v *Volume) findInodeByName(iNodeNum uint32, kind LinkKind) (rec CatalogRecord, ok bool, err error) {
 	store := storeFileLinks
 	prefix := inodeNamePrefix
 	wantType := CatalogRecordFile
@@ -519,29 +561,35 @@ func (v *Volume) findInodeByName(iNodeNum uint32, kind LinkKind) (CatalogRecord,
 		wantType = CatalogRecordFolder
 	}
 
-	parent, ok := v.privateDirCNID(store)
-	if !ok {
-		return CatalogRecord{}, false
+	parent, haveStore, err := v.privateDirCNID(store)
+	if err != nil || !haveStore {
+		return CatalogRecord{}, false, err
 	}
 
 	want := prefix + strconv.FormatUint(uint64(iNodeNum), 10)
-	var found CatalogRecord
-	var ok2 bool
-	err := v.walkCatalogChildren(parent, func(key CatalogKey, payload []byte) error {
-		if key.NameString() != want {
+	sk := newLookupSkipper(v, keyedRelevance(parent, func(name string) bool { return name == want }))
+	c := claims{what: fmt.Sprintf("inode name %q", want)}
+	err = v.walkCatalogChildren(context.Background(), parent, sk, func(ref recordRef, key CatalogKey, payload []byte) error {
+		if v.catalogKeyName(key) != want {
 			return nil
 		}
-		r, err := v.decodeCatalogRecord(key, payload)
-		if err != nil || r.Type != wantType {
-			return nil
+		r, decoded, err := v.decodeLeafRecord(sk, "", ref, key, payload)
+		if decoded && r.Type == wantType {
+			c.add(r, ref)
 		}
-		found, ok2 = r, true
-		return ErrStopWalk
+		return err
 	})
-	if err != nil && !errors.Is(err, ErrStopWalk) {
-		return CatalogRecord{}, false
+	if err != nil {
+		return CatalogRecord{}, false, err
 	}
-	return found, ok2
+	if c.none(sk) {
+		return CatalogRecord{}, false, nil
+	}
+	rec, err = c.sole(sk)
+	if err != nil {
+		return CatalogRecord{}, false, err
+	}
+	return rec, true, nil
 }
 
 // hardLinkStore names one of the two private directories HFS+ keeps at the
@@ -561,63 +609,100 @@ const (
 	numHardLinkStores
 )
 
+// name is the store's name as Apple writes it.
+func (s hardLinkStore) name() string {
+	if s == storeDirLinks {
+		return dirLinkDirName
+	}
+	return privateDataDirName
+}
+
 // privateDirCNID finds one of the two hard-link stores in the volume root.
 //
 // Both results are cached, including the negative one: a volume with many
 // hard links — a Time Machine backup is the normal case — would otherwise
 // rescan the root for every one of them, and a volume with no directory links
-// at all would rescan it for every file link that misses. The lock is dropped
+// at all would rescan it for every file link that misses. A search that failed
+// is not cached, because it proved nothing either way. The lock is dropped
 // before walking, so at worst two callers race and both do the search; holding
 // it across walkCatalogChildren would deadlock against the node cache.
-func (v *Volume) privateDirCNID(store hardLinkStore) (uint32, bool) {
+func (v *Volume) privateDirCNID(store hardLinkStore) (uint32, bool, error) {
 	v.mu.RLock()
 	c := v.privDirs[store]
 	v.mu.RUnlock()
 	if c.looked {
-		return c.cnid, c.found
+		return c.cnid, c.found, nil
 	}
 
-	cnid, found := v.findPrivateDir(store)
+	cnid, found, err := v.findPrivateDir(store)
+	if err != nil {
+		return 0, false, err
+	}
 
 	v.mu.Lock()
 	v.privDirs[store] = privDirCache{cnid: cnid, found: found, looked: true}
 	v.mu.Unlock()
-	return cnid, found
+	return cnid, found, nil
 }
 
-// findPrivateDir scans the volume root for one store.
+// isPrivateDirName reports whether a root entry's name is the given store's.
 //
 // Both names contain "HFS+ Private", so the file store has to be identified by
 // what it is *not*: the directory store's name contains the file store's
 // substring, but not the other way round. isSystemFile keys off the same
 // substring, which is why neither directory is reported as user content.
-func (v *Volume) findPrivateDir(store hardLinkStore) (uint32, bool) {
-	var cnid uint32
-	var ok bool
-	err := v.walkCatalogChildren(rootFolderCNID, func(key CatalogKey, payload []byte) error {
-		name := key.NameString()
-		isDirStore := strings.Contains(name, dirLinkDirNameSub)
-		switch store {
-		case storeDirLinks:
-			if !isDirStore {
-				return nil
-			}
-		default:
-			if isDirStore || !strings.Contains(name, privateDataDirNameSub) {
-				return nil
-			}
-		}
-		r, err := v.decodeCatalogRecord(key, payload)
-		if err != nil || r.Type != CatalogRecordFolder {
+func isPrivateDirName(store hardLinkStore, name string) bool {
+	isDirStore := strings.Contains(name, dirLinkDirNameSub)
+	if store == storeDirLinks {
+		return isDirStore
+	}
+	return !isDirStore && strings.Contains(name, privateDataDirNameSub)
+}
+
+// findPrivateDir scans the volume root for one store.
+//
+// The folder with the store's exact name is the store. Any root folder whose
+// name contains the store's text answers too, and the first of those used to
+// be taken: on HFS+ the store's leading NULs fold to 0xFFFF and sort after
+// every other name, so a folder of the user's named, say, "HFS+ Private notes"
+// came first, and hard links resolved into it. A folder that only contains the
+// text is the store only when no folder has the exact name, as on a volume
+// whose writer spelled the name differently, and only when it is the one.
+func (v *Volume) findPrivateDir(store hardLinkStore) (cnid uint32, ok bool, err error) {
+	matches := func(name string) bool { return isPrivateDirName(store, name) }
+	sk := newLookupSkipper(v, keyedRelevance(rootFolderCNID, matches))
+	exact := claims{what: fmt.Sprintf("the hard-link store name %q", store.name())}
+	loose := claims{what: fmt.Sprintf("a name like the hard-link store's, %q", store.name())}
+	err = v.walkCatalogChildren(context.Background(), rootFolderCNID, sk, func(ref recordRef, key CatalogKey, payload []byte) error {
+		name := v.catalogKeyName(key)
+		if !matches(name) {
 			return nil
 		}
-		cnid, ok = r.CNID, true
-		return ErrStopWalk
+		r, decoded, err := v.decodeLeafRecord(sk, "", ref, key, payload)
+		switch {
+		case !decoded || r.Type != CatalogRecordFolder:
+		case name == store.name():
+			exact.add(r, ref)
+		default:
+			loose.add(r, ref)
+		}
+		return err
 	})
-	if err != nil && !errors.Is(err, ErrStopWalk) {
-		return 0, false
+	if err != nil {
+		return 0, false, err
 	}
-	return cnid, ok
+	c := &exact
+	if len(exact.found) == 0 {
+		c = &loose
+	}
+	if c.none(sk) {
+		return 0, false, nil
+	}
+	rec, err := c.sole(sk)
+	if err != nil {
+		return 0, false, err
+	}
+	return rec.CNID, true, nil
 }
 
 func (v *Volume) hydrateCatalogRecord(rec CatalogRecord) (CatalogRecord, error) {
@@ -625,7 +710,7 @@ func (v *Volume) hydrateCatalogRecord(rec CatalogRecord) (CatalogRecord, error) 
 	if err != nil {
 		return CatalogRecord{}, err
 	}
-	return v.hydrateCompressedRecord(resolved), nil
+	return v.hydrateCompressedRecord(resolved)
 }
 
 // GetTimes returns the MACB timestamp set for a catalog node.
@@ -687,51 +772,34 @@ func (v *Volume) OpenPath(path string) (CatalogRecord, error) {
 	return cur, nil
 }
 
+// findChild finds the file or folder filed under name in parent.
+//
+// It reads the parent's whole run of children rather than stopping at the
+// first name that matches, because a name is unique only while it is whole:
+// see claims. Names are matched with cmp instead of by keyed lookup, so the
+// volume's collation never has to be reproduced here — see compareCatalogKeys.
 func (v *Volume) findChild(parent uint32, name string, cmp func(a, b string) bool) (CatalogRecord, error) {
-	var out CatalogRecord
-	var found bool
-	var lastCandidate CatalogRecord
-	var lastCandidateFound bool
-
-	// Scans only this parent's run of children rather than the whole catalog.
-	// Names are matched with cmp instead of by keyed lookup, so the volume's
-	// collation never has to be reproduced here — see compareCatalogKeys.
-	err := v.walkCatalogChildren(parent, func(key CatalogKey, payload []byte) error {
-		r, err := v.decodeCatalogRecord(key, payload)
-		if err != nil {
-			v.noteDecodeFailure("catalog_decode", key.ParentCNID)
+	named := func(n string) bool { return cmp(n, name) }
+	sk := newLookupSkipper(v, keyedRelevance(parent, named))
+	c := claims{what: fmt.Sprintf("name %q in folder %d", name, parent)}
+	err := v.walkCatalogChildren(context.Background(), parent, sk, func(ref recordRef, key CatalogKey, payload []byte) error {
+		if !named(v.catalogKeyName(key)) {
 			return nil
 		}
-		if r.ParentCNID != parent {
-			return nil
+		r, ok, err := v.decodeLeafRecord(sk, "", ref, key, payload)
+		if ok && isFileOrFolder(r) {
+			c.add(r, ref)
 		}
-		if cmp(r.Name, name) {
-			// Skip empty file records that appear to be placeholders
-			if v.kind != KindHFS && r.Type == CatalogRecordFile && r.DataFork.LogicalSize == 0 && r.DataFork.TotalBlocks == 0 {
-				// This might be a placeholder; keep looking for a non-empty record with the same name
-				if !lastCandidateFound {
-					lastCandidate = r
-					lastCandidateFound = true
-				}
-				return nil // Continue searching
-			}
-			out = r
-			found = true
-			return ErrStopWalk
-		}
-		return nil
+		return err
 	})
-	if err != nil && !errors.Is(err, ErrStopWalk) {
+	if err != nil {
 		return CatalogRecord{}, err
 	}
-	if found {
-		return v.hydrateCatalogRecord(out)
+	rec, err := c.sole(sk)
+	if err != nil {
+		return CatalogRecord{}, err
 	}
-	if lastCandidateFound {
-		// Fall back to the placeholder if no real record exists
-		return v.hydrateCatalogRecord(lastCandidate)
-	}
-	return CatalogRecord{}, ErrNotFound
+	return v.hydrateCatalogRecord(rec)
 }
 
 func (v *Volume) catalogNameComparer() (func(a, b string) bool, error) {
@@ -745,12 +813,7 @@ func (v *Volume) catalogNameComparer() (func(a, b string) bool, error) {
 			return strings.EqualFold(a, b)
 		}, nil
 	}
-
-	h, err := v.CatalogBTreeHeader()
-	if err != nil {
-		return nil, err
-	}
-	if v.kind == KindHFSX && h.CompType == btreeCompTypeSensitive {
+	if v.caseSensitive {
 		return func(a, b string) bool {
 			return a == b
 		}, nil
@@ -797,15 +860,26 @@ func (v *Volume) ReadDirCNID(cnid uint32) ([]DirEntry, error) {
 	return out, nil
 }
 
+// WalkDir invokes cb for each entry of the directory at path. It is
+// [Volume.WalkDirWithOptions] with zero options: on a damaged catalog it stops
+// at the first thing it cannot read and returns a [*SkipError].
 func (v *Volume) WalkDir(path string, cb func(DirEntry) error) error {
+	return v.WalkDirWithOptions(context.Background(), path, WalkOptions{}, cb)
+}
+
+// WalkDirWithOptions is [Volume.WalkDirCNIDWithOptions] for the directory at
+// path. Skips name the lost entry's path when its key's name could be read.
+func (v *Volume) WalkDirWithOptions(ctx context.Context, path string, opts WalkOptions, cb func(DirEntry) error) error {
 	rec, err := v.OpenPath(path)
 	if err != nil {
 		return err
 	}
-	return v.WalkDirCNID(rec.CNID, cb)
+	dir := "/" + strings.Join(splitPath(path), "/")
+	return v.walkDir(ctx, rec.CNID, dir, opts, cb)
 }
 
-// WalkDirCNID invokes cb for each entry of the directory with this CNID.
+// WalkDirCNID invokes cb for each entry of the directory with this CNID. It is
+// [Volume.WalkDirCNIDWithOptions] with zero options.
 //
 // A directory hard link is followed: the listing is the target directory's,
 // because OpenCNID resolves the stub and the children are then read from the
@@ -814,6 +888,29 @@ func (v *Volume) WalkDir(path string, cb func(DirEntry) error) error {
 // of its own — a silent wrong answer where the pre-resolution behaviour was at
 // least an honest ErrNotDir. Use OpenCNIDRaw to see the stub itself.
 func (v *Volume) WalkDirCNID(cnid uint32, cb func(DirEntry) error) error {
+	return v.WalkDirCNIDWithOptions(context.Background(), cnid, WalkOptions{}, cb)
+}
+
+// WalkDirCNIDWithOptions lists the directory with this CNID with the
+// guarantees of opts, as [WalkOptions] describes them for the catalog walks.
+//
+// The listing reads the directory's run of records by keyed descent. When
+// descent cannot complete, it reads the whole catalog instead, and the entries
+// descent delivered are not delivered again. Only faults that can have cost
+// this directory an entry are skipped or returned: one elsewhere in the
+// catalog, met only because of that full read, is recorded through
+// [Volume.Anomalies] instead.
+//
+// A record that does not decode, a child with no name ([SkipUnnamed]), and a
+// child whose hard link cannot be resolved are each reported at the child's
+// own location. Entries before a fault have been delivered when a strict
+// listing stops; in lenient mode the rest of the listing is delivered.
+func (v *Volume) WalkDirCNIDWithOptions(ctx context.Context, cnid uint32, opts WalkOptions, cb func(DirEntry) error) error {
+	return v.walkDir(ctx, cnid, "", opts, cb)
+}
+
+// walkDir lists one directory. dir is its path for reporting skips, or "".
+func (v *Volume) walkDir(ctx context.Context, cnid uint32, dir string, opts WalkOptions, cb func(DirEntry) error) error {
 	rec, err := v.OpenCNID(cnid)
 	if err != nil {
 		return err
@@ -824,13 +921,27 @@ func (v *Volume) WalkDirCNID(cnid uint32, cb func(DirEntry) error) error {
 	if cb == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	parent := rec.CNID
-	err = v.walkCatalogChildren(parent, func(key CatalogKey, payload []byte) error {
-		r, err := v.decodeCatalogRecord(key, payload)
-		if err != nil {
-			v.noteDecodeFailure("catalog_decode", key.ParentCNID)
-			return nil
+	sk := newWalkSkipper(v, opts)
+	sk.relevant = keyedRelevance(parent, nil)
+	pathOf := func(name string) string {
+		if dir == "" || name == "" {
+			return ""
+		}
+		return strings.TrimSuffix(dir, "/") + "/" + name
+	}
+
+	err = v.walkCatalogChildren(ctx, parent, sk, func(ref recordRef, key CatalogKey, payload []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r, ok, err := v.decodeLeafRecord(sk, pathOf(v.catalogKeyName(key)), ref, key, payload)
+		if !ok {
+			return err
 		}
 		if r.ParentCNID != parent {
 			return nil
@@ -838,12 +949,29 @@ func (v *Volume) WalkDirCNID(cnid uint32, cb func(DirEntry) error) error {
 		if r.Type != CatalogRecordFolder && r.Type != CatalogRecordFile {
 			return nil
 		}
+		at := SkipLocation{Node: ref.node, Record: ref.slot, Name: r.Name, CNID: r.CNID, ParentLow: parent, ParentHigh: parent}
 		if r.Name == "" {
-			return nil
+			if r.CNID == parent {
+				// The directory's own record, filed where its thread belongs.
+				// A directory is never one of its own entries, so nothing is
+				// lost; WalkPaths treats the root's the same way.
+				return nil
+			}
+			return sk.skip("", at, SkipUnnamed, fmt.Errorf("libhfs: catalog record for CNID %d has no name: %w", r.CNID, ErrCorrupt))
 		}
-		resolved, err := v.hydrateCatalogRecord(r)
+		// Only the link is resolved. A DirEntry carries nothing decmpfs
+		// decides, so a damaged compression attribute must not cost the
+		// listing an entry.
+		resolved, err := v.resolveHardLinkRecord(r)
 		if err != nil {
-			return err
+			// The child is lost to the listing, not the record at fault, which
+			// can be anywhere: it is reported where the child is, carrying
+			// where the fault was.
+			var se *SkipError
+			if !errors.As(err, &se) {
+				return err
+			}
+			return sk.skip(pathOf(r.Name), at, se.Reason, se)
 		}
 		return cb(DirEntry{
 			Name:        r.Name,
@@ -918,31 +1046,27 @@ func (v *Volume) PathForCNID(cnid uint32) (string, error) {
 }
 
 func (v *Volume) findThreadRecord(targetCNID uint32) (CatalogRecord, error) {
-	var out CatalogRecord
-	found := false
 	// A thread record is keyed on (ownCNID, ""), so it sits at the head of the
-	// run of records whose key parent is the target CNID.
-	err := v.walkCatalogChildren(targetCNID, func(key CatalogKey, payload []byte) error {
-		r, err := v.decodeCatalogRecord(key, payload)
-		if err != nil {
-			v.noteDecodeFailure("catalog_decode", key.ParentCNID)
-			return nil
+	// run of records whose key parent is the target CNID, and a record with any
+	// other name that does not decode cannot have been it. A second record
+	// under that key would sit beside it, among the names that sort first under
+	// any collation, the empty ones; so once a thread is found the search reads
+	// on only while names stay empty, and a folder's listing is not read to
+	// find its thread.
+	sk := newLookupSkipper(v, keyedRelevance(targetCNID, func(name string) bool { return name == "" }))
+	c := claims{what: fmt.Sprintf("the thread of CNID %d", targetCNID)}
+	err := v.walkCatalogChildren(context.Background(), targetCNID, sk, func(ref recordRef, key CatalogKey, payload []byte) error {
+		if len(c.found) > 0 && v.catalogKeyName(key) != "" {
+			return ErrStopWalk
 		}
-		if r.Type != CatalogRecordFolderThread && r.Type != CatalogRecordFileThread {
-			return nil
+		r, ok, err := v.decodeLeafRecord(sk, "", ref, key, payload)
+		if ok && (r.Type == CatalogRecordFolderThread || r.Type == CatalogRecordFileThread) && r.ThreadCNID == targetCNID {
+			c.add(r, ref)
 		}
-		if r.ThreadCNID != targetCNID {
-			return nil
-		}
-		out = r
-		found = true
-		return ErrStopWalk
+		return err
 	})
 	if err != nil && !errors.Is(err, ErrStopWalk) {
 		return CatalogRecord{}, err
 	}
-	if !found {
-		return CatalogRecord{}, ErrNotFound
-	}
-	return out, nil
+	return c.sole(sk)
 }

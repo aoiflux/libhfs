@@ -1,7 +1,9 @@
 package libhfs
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"unicode/utf16"
 )
@@ -102,106 +104,80 @@ func readFromExtents(r io.ReaderAt, exts []ExtentDescriptor, blockSize uint32, b
 	return &ParseError{Op: "read_from_extents", Offset: off, Err: ErrShortRead}
 }
 
-func (v *Volume) walkAttributesLeafChain(cb func(key attributesKey, payload []byte) error) error {
-	hdr, err := v.AttributesBTreeHeader()
-	if err != nil {
-		return err
-	}
-	if hdr.NodeSize == 0 {
-		return &ParseError{Op: "walk_attributes_leaf_chain", Offset: 0, Err: ErrInvalidBTreeNode}
-	}
-
-	exts, err := v.resolveForkExtentsFromFork(attributesFileCNID, v.header.AttributesFile, extentKeyTypeData)
-	if err != nil {
-		return err
-	}
-
-	visited := make(map[uint32]struct{})
-	nodeNum := hdr.FirstLeafNode
-	for nodeNum != 0 {
-		if _, ok := visited[nodeNum]; ok {
-			break
-		}
-		visited[nodeNum] = struct{}{}
-
-		node := make([]byte, hdr.NodeSize)
-		if err := readFromExtents(v.reader, exts, v.header.BlockSize, v.baseOffset, int64(nodeNum)*int64(hdr.NodeSize), node); err != nil {
-			return err
-		}
-		desc, err := parseBTreeNodeDescriptor(node)
-		if err != nil {
-			return err
-		}
-
-		for _, rec := range extractNodeRecords(node, desc) {
-			key, consumed, err := parseAttributesKey(rec)
-			if err != nil {
-				continue
-			}
-			if consumed > len(rec) {
-				continue
-			}
-			if err := cb(key, rec[consumed:]); err != nil {
-				return err
-			}
-		}
-
-		nodeNum = desc.ForwardLink
-	}
-	return nil
-}
-
-// readDecmpfsAttr returns the raw com.apple.decmpfs attribute for a file,
-// along with its parsed header.
-func (v *Volume) readDecmpfsAttr(cnid uint32) (decmpfsHeader, []byte, bool, error) {
-	if v.header.AttributesFile.Extents[0].BlockCount == 0 {
+// readDecmpfsAttr returns a file's com.apple.decmpfs header and the payload
+// after it. found is false when the file has no such attribute. One that is
+// there and does not decode is a [*SkipError]: reading it as absent would make
+// a compressed file read as empty.
+func (v *Volume) readDecmpfsAttr(cnid uint32) (hdr decmpfsHeader, payload []byte, found bool, err error) {
+	if !v.hasAttributes() {
 		return decmpfsHeader{}, nil, false, nil
 	}
 
-	var hdr decmpfsHeader
-	var payload []byte
-	found := false
-
-	err := v.walkAttributesForFile(cnid, func(key attributesKey, rec []byte) error {
-		if key.StartBlock != 0 || key.Name != decmpfsAttrName {
+	isDecmpfs := func(name string) bool { return name == decmpfsAttrName }
+	sk := newWalkSkipper(v, WalkOptions{})
+	sk.relevant = keyedRelevance(cnid, isDecmpfs)
+	err = v.walkAttributesForFile(context.Background(), cnid, sk, func(ref recordRef, key attributesKey, rec []byte) error {
+		if !isDecmpfs(key.Name) {
 			return nil
 		}
-		if len(rec) < attrInlineHeaderSize {
-			return nil
+		h, p, derr := parseDecmpfsRecord(rec)
+		if derr != nil {
+			at := SkipLocation{Tree: AttributesBTree, Node: ref.node, Record: ref.slot, Name: key.Name,
+				ParentLow: key.FileID, ParentHigh: key.FileID}
+			return sk.skip("", at, SkipDecodeError, derr)
 		}
-		if be32(rec[0:4]) != attrRecordTypeInlineData {
-			return nil
-		}
-		attrSize := int(be32(rec[12:16]))
-		if attrSize < decmpfsHeaderSize || attrInlineHeaderSize+attrSize > len(rec) {
-			return nil
-		}
-		attr := rec[attrInlineHeaderSize : attrInlineHeaderSize+attrSize]
-		h, ok := parseDecmpfsHeader(attr)
-		if !ok {
-			return nil
-		}
-		hdr = h
-		payload = append([]byte(nil), attr[decmpfsHeaderSize:]...)
-		found = true
+		hdr, payload, found = h, append([]byte(nil), p...), true
 		return ErrStopWalk
 	})
-	if errors.Is(err, ErrMissingExtent) {
-		return decmpfsHeader{}, nil, false, nil
-	}
 	if err != nil && !errors.Is(err, ErrStopWalk) {
 		return decmpfsHeader{}, nil, false, err
 	}
 	return hdr, payload, found, nil
 }
 
-// decompressRecord returns the decompressed contents of a decmpfs file.
+// parseDecmpfsRecord decodes the attributes record holding com.apple.decmpfs.
+// macOS keeps that attribute inline: decmpfs caps it at 3802 bytes
+// (MAX_DECMPFS_XATTR_SIZE) so that it fits one inline record.
+func parseDecmpfsRecord(rec []byte) (decmpfsHeader, []byte, error) {
+	r, err := decodeXAttrRecord(rec)
+	if err != nil {
+		return decmpfsHeader{}, nil, err
+	}
+	if r.recType != attrRecordTypeInlineData {
+		return decmpfsHeader{}, nil, fmt.Errorf("libhfs: %s held in a record of type %#x, not inline: %w",
+			decmpfsAttrName, r.recType, ErrCorrupt)
+	}
+	h, ok := parseDecmpfsHeader(r.inline)
+	if !ok {
+		return decmpfsHeader{}, nil, fmt.Errorf("libhfs: %s value of %d bytes is not a decmpfs header: %w",
+			decmpfsAttrName, len(r.inline), ErrCorrupt)
+	}
+	return h, r.inline[decmpfsHeaderSize:], nil
+}
+
+// missingDecmpfs is the error for a file flagged UF_COMPRESSED whose data fork
+// is empty and which has no com.apple.decmpfs attribute, and nil for any other.
+// Its contents were in that attribute or in the resource fork it described, so
+// reading it as an empty file would misstate it.
+func missingDecmpfs(rec CatalogRecord) error {
+	if rec.Perms.OwnerFlags&ufCompressed == 0 || rec.DataFork.LogicalSize != 0 {
+		return nil
+	}
+	return &ParseError{Op: "decmpfs", Offset: int64(rec.CNID), Err: fmt.Errorf(
+		"%w: CNID %d is flagged compressed and has no %s attribute", ErrCorrupt, rec.CNID, decmpfsAttrName)}
+}
+
+// decompressRecord returns the decompressed contents of a decmpfs file, and
+// ErrNotFound for a file that is not compressed.
 func (v *Volume) decompressRecord(rec CatalogRecord) ([]byte, error) {
 	hdr, payload, ok, err := v.readDecmpfsAttr(rec.CNID)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
+		if err := missingDecmpfs(rec); err != nil {
+			return nil, err
+		}
 		return nil, ErrNotFound
 	}
 	if hdr.storedInResourceFork() {
@@ -218,19 +194,22 @@ func (v *Volume) decompressRecord(rec CatalogRecord) ([]byte, error) {
 // Testing that *both* forks are empty — as this once did — misses every
 // resource-fork-backed compressed file, since those have a populated resource
 // fork by definition, leaving them reported as zero-length.
-func (v *Volume) hydrateCompressedRecord(rec CatalogRecord) CatalogRecord {
-	if rec.Type != CatalogRecordFile {
-		return rec
-	}
-	if rec.DataFork.LogicalSize != 0 {
-		return rec
+func (v *Volume) hydrateCompressedRecord(rec CatalogRecord) (CatalogRecord, error) {
+	if rec.Type != CatalogRecordFile || rec.DataFork.LogicalSize != 0 {
+		return rec, nil
 	}
 	hdr, _, ok, err := v.readDecmpfsAttr(rec.CNID)
-	if err != nil || !ok {
-		return rec
+	if err != nil {
+		return CatalogRecord{}, err
+	}
+	if !ok {
+		if err := missingDecmpfs(rec); err != nil {
+			return CatalogRecord{}, err
+		}
+		return rec, nil
 	}
 	rec.Compressed = true
 	rec.CompressionType = hdr.CompressionType
 	rec.DataFork.LogicalSize = hdr.UncompressedSize
-	return rec
+	return rec, nil
 }

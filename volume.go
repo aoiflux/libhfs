@@ -9,15 +9,23 @@ import (
 	"time"
 )
 
-func parseHFSWrapperEmbeddedOffset(mdb []byte) (int64, bool) {
+// parseHFSWrapperEmbeddedOffset returns where an HFS wrapper's embedded HFS+
+// volume begins, and false for an MDB that announces no embedded volume.
+//
+// An MDB that announces one (drEmbedSigWord) and does not locate it is an
+// error. Reading it as plain classic HFS instead would open the wrapper's own
+// volume, which typically holds only a note for systems that cannot read HFS+
+// saying where the files went, and report it as all there is: every file on
+// the embedded volume would be silently missing.
+func parseHFSWrapperEmbeddedOffset(mdb []byte, origin int64) (int64, bool, error) {
 	if len(mdb) < volumeHeaderSize {
-		return 0, false
+		return 0, false, nil
 	}
 	if be16(mdb[volHdrSignature:volHdrSignature+2]) != signatureHFS {
-		return 0, false
+		return 0, false, nil
 	}
 	if be16(mdb[hfsMDBOffEmbedSigWord:hfsMDBOffEmbedSigWord+2]) != signatureHFSP {
-		return 0, false
+		return 0, false, nil
 	}
 
 	allocBlockSize := be32(mdb[hfsMDBOffBlockSize : hfsMDBOffBlockSize+4])
@@ -26,10 +34,11 @@ func parseHFSWrapperEmbeddedOffset(mdb []byte) (int64, bool) {
 	embedBlockCount := be16(mdb[hfsMDBOffEmbedExtent+2 : hfsMDBOffEmbedExtent+4])
 
 	if allocBlockSize == 0 || embedBlockCount == 0 {
-		return 0, false
+		return 0, true, &ParseError{Op: "parse_hfs_wrapper", Offset: origin + volumeHeaderOffset + hfsMDBOffEmbedExtent,
+			Err: ErrMissingExtent}
 	}
 
-	return int64(allocBlockStart512)*hfsSectorSize + int64(embedStartBlock)*int64(allocBlockSize), true
+	return int64(allocBlockStart512)*hfsSectorSize + int64(embedStartBlock)*int64(allocBlockSize), true, nil
 }
 
 // parseHFSMasterDirectoryBlock decodes a classic HFS MDB. It returns the header,

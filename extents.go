@@ -118,6 +118,18 @@ func (v *Volume) resolveForkExtents(cnid uint32, resource bool) ([]ExtentDescrip
 }
 
 func (v *Volume) resolveForkExtentsFromFork(cnid uint32, fork ForkData, forkType uint8) ([]ExtentDescriptor, error) {
+	exts, err := v.resolveForkExtentsPrefix(cnid, fork, forkType)
+	if err != nil {
+		return nil, err
+	}
+	return exts, nil
+}
+
+// resolveForkExtentsPrefix resolves a fork's extents. When it cannot resolve
+// them all, it returns why together with the extents it did resolve that map
+// the fork's first blocks with no gap, for a reader that reports the fault and
+// reads on as far as those reach.
+func (v *Volume) resolveForkExtentsPrefix(cnid uint32, fork ForkData, forkType uint8) ([]ExtentDescriptor, error) {
 	out := compactExtents(fork.Extents[:])
 	if fork.TotalBlocks == 0 {
 		return out, nil
@@ -128,30 +140,37 @@ func (v *Volume) resolveForkExtentsFromFork(cnid uint32, fork ForkData, forkType
 		return trimExtentsToBlocks(out, fork.TotalBlocks), nil
 	}
 
+	// A fault counts when it can have cost this file a record. If the extents
+	// found then fall short, the fault is what is returned: ErrMissingExtent
+	// would say the volume lacks a record that it may hold but could not read.
+	sk := newLookupSkipper(v, keyedRelevance(cnid, nil))
 	overflow := make(map[uint32][]ExtentDescriptor)
-	err := v.walkExtentsForFork(cnid, forkType, func(key ExtentsKey, payload []byte) error {
+	err := v.walkExtentsForFork(cnid, forkType, sk, func(ref recordRef, key ExtentsKey, payload []byte) error {
 		extents, err := v.parseExtentsRecordByKind(payload)
 		if err != nil {
-			return nil
+			at := SkipLocation{Tree: ExtentsBTree, Node: ref.node, Record: ref.slot, ParentLow: cnid, ParentHigh: cnid}
+			return sk.skip("", at, SkipDecodeError, err)
 		}
 		overflow[key.StartBlock] = compactExtents(extents)
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 
 	for covered < fork.TotalBlocks {
 		next, ok := overflow[covered]
 		if !ok || len(next) == 0 {
-			return nil, &ParseError{Op: "resolve_fork_extents", Offset: int64(cnid), Err: ErrMissingExtent}
+			if sk.first != nil {
+				return out, sk.first
+			}
+			return out, &ParseError{Op: "resolve_fork_extents", Offset: int64(cnid), Err: ErrMissingExtent}
 		}
-		before := covered
-		out = append(out, next...)
-		covered = extentBlockCount(out)
-		if covered <= before {
-			return nil, &ParseError{Op: "resolve_fork_extents", Offset: int64(cnid), Err: ErrCorrupt}
+		grown := append(out, next...)
+		if extentBlockCount(grown) <= covered {
+			return out, &ParseError{Op: "resolve_fork_extents", Offset: int64(cnid), Err: ErrCorrupt}
 		}
+		out, covered = grown, extentBlockCount(grown)
 	}
 
 	out = trimExtentsToBlocks(out, fork.TotalBlocks)

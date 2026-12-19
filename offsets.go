@@ -103,6 +103,10 @@ const (
 	bsdFileMode   = 10
 	bsdSpecial    = 14 // union: iNodeNum | linkCount | rawDevice
 	bsdInfoSize   = 16
+
+	// ufCompressed is UF_COMPRESSED from <sys/stat.h>, in ownerFlags: decmpfs
+	// holds the file's contents, not its data fork.
+	ufCompressed = 0x20
 )
 
 // HFSPlusCatalogThread — the record that maps a CNID back to its parent and
@@ -292,8 +296,10 @@ const (
 	// chunkCountSize is the little-endian chunk count that begins the table,
 	// and the origin every chunk offset in the table is relative to.
 	chunkCountSize = 4
-	// chunkEntrySize is one (offset, length) pair, both little-endian.
-	chunkEntrySize = 8
+	// chunkEntrySize is one (offset, length) pair, both little-endian, each
+	// chunkEntryFieldSize wide.
+	chunkEntrySize      = 8
+	chunkEntryFieldSize = 4
 )
 
 // Structural limits used to sanity-check values read from a volume.

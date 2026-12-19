@@ -465,9 +465,12 @@ func buildImageWithDeletedRecord(t testing.TB, cnid uint32, name string) []byte 
 
 	const (
 		blockSize    = uint32(4096)
+		allocBlock   = uint32(1)
 		catalogBlock = uint32(2)
 		nodeSize     = uint16(1024)
 		dataBlock    = uint32(6)
+		catalogNodes = uint32(2)  // the header node and the one leaf
+		inUseBits    = byte(0xE0) // blocks 0 to 2, most significant bit first
 	)
 
 	img := make([]byte, int(dataBlock+2)*int(blockSize))
@@ -484,8 +487,16 @@ func buildImageWithDeletedRecord(t testing.TB, cnid uint32, name string) []byte 
 	binary.BigEndian.PutUint32(vh[272+16:272+20], catalogBlock)
 	binary.BigEndian.PutUint32(vh[272+20:272+24], 1)
 
-	// The allocation file is absent, so every block reads as free — which makes
-	// the recovered record's blocks look intact rather than reused.
+	// The allocation file marks only the metadata blocks in use, so the
+	// recovered record's block reads as free: intact rather than reused. This
+	// fixture once had no allocation file, and passed only because carving
+	// took a bitmap it could not read for one that marked every block free.
+	alloc := vh[volHdrAllocationFile : volHdrAllocationFile+forkDataSize]
+	binary.BigEndian.PutUint64(alloc[forkDataLogicalSize:], uint64(blockSize))
+	binary.BigEndian.PutUint32(alloc[forkDataTotalBlocks:], 1)
+	binary.BigEndian.PutUint32(alloc[forkDataExtents:], allocBlock)
+	binary.BigEndian.PutUint32(alloc[forkDataExtents+4:], 1)
+	img[int(allocBlock)*int(blockSize)] = inUseBits
 
 	live := [][]byte{
 		append(buildCatalogKey(rootFolderCNID, ""), buildFolderRecord(rootFolderCNID, 1)...),
@@ -506,16 +517,19 @@ func buildImageWithDeletedRecord(t testing.TB, cnid uint32, name string) []byte 
 	if err != nil {
 		t.Fatalf("parseBTreeNodeDescriptor: %v", err)
 	}
-	slack, base := nodeSlackRegion(node, desc)
+	slack, base, err := nodeSlackRegion(node, desc)
+	if err != nil {
+		t.Fatalf("nodeSlackRegion: %v", err)
+	}
 	if len(slack) < len(stale) {
 		t.Fatalf("node slack is %d bytes, need %d for the deleted record", len(slack), len(stale))
 	}
 	copy(node[base:], stale)
 
 	catBase := int(catalogBlock * blockSize)
-	copy(img[catBase:catBase+int(nodeSize)],
-		makeNode(nodeSize, btreeNodeTypeHead,
-			[][]byte{buildBTreeHeaderRecordBytesAt(nodeSize, 2, 1, 1)}))
+	// A header node with its node map, which the free-node search reads.
+	copy(img[catBase:catBase+int(nodeSize)], headerNodeWithNodeMap(nodeSize,
+		buildBTreeHeaderRecordBytesAt(nodeSize, catalogNodes, 1, 1), catalogNodes, noFreeNode))
 	copy(img[catBase+int(nodeSize):catBase+2*int(nodeSize)], node)
 
 	// Content the deleted record points at, still on disk.
@@ -537,7 +551,10 @@ func TestNodeSlackRegion(t *testing.T) {
 		t.Fatalf("parseBTreeNodeDescriptor: %v", err)
 	}
 
-	slack, base := nodeSlackRegion(node, desc)
+	slack, base, err := nodeSlackRegion(node, desc)
+	if err != nil {
+		t.Fatalf("nodeSlackRegion: %v", err)
+	}
 	if len(slack) == 0 {
 		t.Fatal("no slack region found in a node with room to spare")
 	}

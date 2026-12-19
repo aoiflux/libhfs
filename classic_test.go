@@ -68,7 +68,7 @@ func TestTextEncodingRawPreservesBytes(t *testing.T) {
 	}
 
 	vol.SetTextEncoding(TextEncodingRaw)
-	if got := vol.decodeHFSName(raw); got != "¥x" {
+	if got := vol.decodeHFSName(raw); got != "\u008e\u00a5x" {
 		t.Errorf("raw encoding: got %q, want the byte values widened", got)
 	}
 	if vol.TextEncoding() != TextEncodingRaw {

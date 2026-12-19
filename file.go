@@ -55,6 +55,9 @@ func (f *File) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// ReadAt reads the fork at off. It returns io.EOF at the fork's logical end,
+// and [ErrMissingExtent] where the fork's extents end before that: the bytes
+// past them are the file's, and the volume no longer says where they are.
 func (f *File) ReadAt(p []byte, off int64) (int, error) {
 	if f == nil {
 		return 0, &ParseError{Op: "file_read_at", Offset: off, Err: ErrCorrupt}
@@ -125,10 +128,10 @@ func (f *File) ReadAt(p []byte, off int64) (int, error) {
 	}
 
 	if wrote < want {
-		if wrote == 0 {
-			return 0, io.EOF
-		}
-		return wrote, io.EOF
+		// The extents end before the fork's logical size does. That is not the
+		// end of the file, and reporting io.EOF would pass the bytes the
+		// extents hold off as all of it.
+		return wrote, &ParseError{Op: "file_read_at", Offset: off + int64(wrote), Err: ErrMissingExtent}
 	}
 	if int64(off)+int64(wrote) >= f.size {
 		return wrote, io.EOF
@@ -160,7 +163,10 @@ func (f *File) ReadAll() ([]byte, error) {
 	if err != nil && err != io.EOF {
 		return nil, err
 	}
-	return buf[:n], nil
+	if int64(n) != f.size {
+		return nil, &ParseError{Op: "file_read_all", Offset: int64(n), Err: ErrShortRead}
+	}
+	return buf, nil
 }
 
 func (v *Volume) OpenFileByCNID(cnid uint32) (*File, error) {

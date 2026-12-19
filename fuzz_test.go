@@ -3,6 +3,8 @@ package libhfs
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"testing"
@@ -28,13 +30,33 @@ import (
 // sustains 180k execs/sec unaffected. Fuzzing is working; only the counter is
 // wrong, so judge a run by whether it reports a failure, not by the rate.
 
-// FuzzWalkWithOptions is the one target here that checks an answer as well as
-// survival. It damages fixed fixtures at two offsets and holds the strict walks
-// to their promise, using the oracle in walkskip_test.go: a strict walk that
+// FuzzWalkWithOptions checks an answer as well as survival. It damages fixed
+// fixtures at two offsets and holds the strict walks, in both their forms, to
+// their promise, using the oracle in walkskip_test.go: a strict walk that
 // returns nil has delivered every record the damage did not touch. Damaging a
 // known volume, rather than fuzzing whole images as FuzzOpen does, is what
 // leaves something to compare the answer with.
 func FuzzWalkWithOptions(f *testing.F) {
+	addOracleSeeds(f)
+	f.Fuzz(func(t *testing.T, fixture uint8, off1 uint32, val1 byte, off2 uint32, val2 byte) {
+		fuzzOracleDamage(t, fixture, off1, val1, off2, val2, (*walkOracle).checkWalks)
+	})
+}
+
+// FuzzLookups damages the same fixtures and holds lookups to never calling a
+// record absent that is still there: OpenCNID and OpenPath of a record whose
+// own bytes, and those of the records each reads to find it, were not touched
+// return that record or an error that is not ErrNotFound.
+func FuzzLookups(f *testing.F) {
+	addOracleSeeds(f)
+	f.Fuzz(func(t *testing.T, fixture uint8, off1 uint32, val1 byte, off2 uint32, val2 byte) {
+		fuzzOracleDamage(t, fixture, off1, val1, off2, val2, (*walkOracle).checkLookups)
+	})
+}
+
+// addOracleSeeds seeds a damage fuzzer with the faults the oracle fixtures are
+// known to hide in, so a short run starts where the bugs were.
+func addOracleSeeds(f *testing.F) {
 	leaf := func(n uint32) uint32 { return uint32(fixtureCatalogBase) + n*uint32(validTreeNodeSize) }
 	leafRecords := uint32(fixtureCatalogBase) + btreeNodeDescSize + btHdrLeafRecords
 	const lowByte = 3 // of a big-endian uint32
@@ -52,23 +74,34 @@ func FuzzWalkWithOptions(f *testing.F) {
 		leafRecords+lowByte, byte(validTreeRecordCount-1))
 	f.Add(uint8(1), uint32(0), byte(0), uint32(0), byte(0))
 	f.Add(uint8(2), uint32(0), byte(0), uint32(0), byte(0))
+	// What keyed descent once took for an empty tree or the end of one: a
+	// header with no root or no records, and a leaf chain cut or emptied.
+	hdr := uint32(fixtureCatalogBase) + btreeNodeDescSize
+	f.Add(uint8(1), hdr+btHdrRootNode+lowByte, byte(0), uint32(0), byte(0))
+	f.Add(uint8(1), hdr+btHdrLeafRecords+lowByte, byte(0), uint32(0), byte(0))
+	f.Add(uint8(0), leaf(target)+nodeForwardLink+lowByte, byte(target+2), uint32(0), byte(0))
+	f.Add(uint8(0), leaf(target)+nodeNumRecords+1, byte(0), uint32(0), byte(0))
+	f.Add(uint8(0), leaf(packedIndexNode)+nodeType, byte(0xFF), uint32(0), byte(0))
+}
 
-	f.Fuzz(func(t *testing.T, fixture uint8, off1 uint32, val1 byte, off2 uint32, val2 byte) {
-		o := fuzzOracle(t, int(fixture)%len(oracleFixtures))
-		img := append([]byte(nil), o.img...)
-		mutated := make([]int, 0, 2)
-		for _, m := range []struct {
-			off uint32
-			val byte
-		}{{off1, val1}, {off2, val2}} {
-			i := int(m.off % uint32(len(img)))
-			img[i] = m.val
-			mutated = append(mutated, i)
-		}
-		if msg := o.check(img, mutated); msg != "" {
-			t.Fatalf("fixture %s, bytes %v: %s", oracleFixtures[int(fixture)%len(oracleFixtures)].name, mutated, msg)
-		}
-	})
+// fuzzOracleDamage writes two bytes into a copy of an oracle fixture and fails
+// if check finds a broken promise.
+func fuzzOracleDamage(t *testing.T, fixture uint8, off1 uint32, val1 byte, off2 uint32, val2 byte,
+	check func(*walkOracle, []byte, []int) string) {
+	o := fuzzOracle(t, int(fixture)%len(oracleFixtures))
+	img := append([]byte(nil), o.img...)
+	mutated := make([]int, 0, 2)
+	for _, m := range []struct {
+		off uint32
+		val byte
+	}{{off1, val1}, {off2, val2}} {
+		i := int(m.off % uint32(len(img)))
+		img[i] = m.val
+		mutated = append(mutated, i)
+	}
+	if msg := check(o, img, mutated); msg != "" {
+		t.Fatalf("fixture %s, bytes %v: %s", oracleFixtures[int(fixture)%len(oracleFixtures)].name, mutated, msg)
+	}
 }
 
 // fuzzOracles holds one oracle per fixture for the life of a fuzz worker:
@@ -136,9 +169,11 @@ func FuzzOpen(f *testing.F) {
 		// HFS, so it is the kind of thing an adversarial length byte breaks.
 		_, _ = vol.VolumeName()
 		_ = vol.WalkPaths(func(string, CatalogRecord) error { return nil })
-		noSkip := func(string, SkipLocation, SkipReason, error) error { return nil }
-		_ = vol.WalkPathsWithOptions(context.Background(), WalkOptions{OnSkip: noSkip},
+		err = vol.WalkPathsWithOptions(context.Background(), WalkOptions{OnSkip: noSkip},
 			func(string, CatalogRecord) error { return nil })
+		if msg := returnedLoss("WalkPathsWithOptions", err); msg != "" {
+			t.Fatal(msg)
+		}
 		_ = vol.WalkCatalogWithOptions(context.Background(), WalkOptions{StopOnReadError: true},
 			func(CatalogRecord) error { return nil })
 		// Report(nil) omits the file listing by default, which is what keeps
@@ -192,7 +227,7 @@ func FuzzParseBTreeNode(f *testing.F) {
 				t.Fatalf("orderedNodeRecords returned %d, want %d", len(strict), desc.NumRecords)
 			}
 		}
-		_, _ = nodeSlackRegion(node, desc)
+		_, _, _ = nodeSlackRegion(node, desc)
 		_, _ = parseNodeRecordOffsets(node, desc.NumRecords)
 	})
 }
@@ -256,8 +291,28 @@ func FuzzDecmpfs(f *testing.F) {
 	})
 }
 
+// fuzzCarveMaxBlocks bounds the volumes FuzzWalkDeleted carves unallocated
+// space on. A lenient carve reports every unreadable block, and a fuzzed header
+// can claim billions of them beyond the end of a small input.
+const fuzzCarveMaxBlocks = 4096
+
+// noSkip is an OnSkip that hears each skip and carries on.
+func noSkip(string, SkipLocation, SkipReason, error) error { return nil }
+
+// returnedLoss describes a loss a lenient operation returned instead of
+// handing it to OnSkip, or returns "". The caller asked to hear about each
+// loss, and to have the operation go on past it.
+func returnedLoss(what string, err error) string {
+	var se *SkipError
+	if errors.As(err, &se) {
+		return fmt.Sprintf("%s with OnSkip returned a loss instead of reporting it: %v", what, err)
+	}
+	return ""
+}
+
 func FuzzWalkDeleted(f *testing.F) {
 	f.Add(buildImageWithDeletedRecord(f, 400, "gone.txt"))
+	f.Add(buildCarveImage(f, cvDamage{}))
 	f.Add(buildValidCatalogImage(f))
 	f.Add(make([]byte, volumeHeaderOffset+volumeHeaderSize))
 
@@ -270,11 +325,17 @@ func FuzzWalkDeleted(f *testing.F) {
 
 		// Carving is the path most exposed to malformed input: it decodes bytes
 		// that were never meant to be records.
-		_ = vol.WalkDeleted(&RecoveryOptions{
+		opts := RecoveryOptions{
 			ScanNodeSlack:      true,
 			ScanFreeNodes:      true,
+			ScanUnallocated:    vol.header.TotalBlocks <= fuzzCarveMaxBlocks,
 			IncludeStaleCopies: true,
-		}, func(DeletedRecord) error { return nil })
+		}
+		_ = vol.WalkDeleted(&opts, func(DeletedRecord) error { return nil })
+		opts.OnSkip = noSkip
+		if msg := returnedLoss("WalkDeleted", vol.WalkDeleted(&opts, func(DeletedRecord) error { return nil })); msg != "" {
+			t.Fatal(msg)
+		}
 	})
 }
 
@@ -290,6 +351,10 @@ func FuzzXAttr(f *testing.F) {
 		vol.SetMaxAlloc(1 << 20)
 
 		_ = vol.WalkXAttrs(func(XAttr) error { return nil })
+		err = vol.WalkXAttrsWithOptions(context.Background(), WalkOptions{OnSkip: noSkip}, func(XAttr) error { return nil })
+		if msg := returnedLoss("WalkXAttrsWithOptions", err); msg != "" {
+			t.Fatal(msg)
+		}
 		for _, cnid := range []uint32{rootFolderCNID, 100, 101} {
 			attrs, err := vol.ListXAttrs(cnid)
 			if err != nil {

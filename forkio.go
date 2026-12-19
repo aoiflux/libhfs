@@ -1,5 +1,7 @@
 package libhfs
 
+import "errors"
+
 // Reserved catalog node IDs for the special files described by the volume
 // header. Their forks are addressed like any other file's, so extent resolution
 // needs their CNIDs to look up overflow records.
@@ -20,10 +22,20 @@ const (
 // header are by definition its whole extent list. Every other special file may
 // legitimately overflow and is resolved through the tree.
 func (v *Volume) forkExtents(cnid uint32, fork ForkData) ([]ExtentDescriptor, error) {
+	exts, err := v.forkExtentsPrefix(cnid, fork)
+	if err != nil {
+		return nil, err
+	}
+	return exts, nil
+}
+
+// forkExtentsPrefix is forkExtents that, when the extents cannot all be
+// resolved, also returns those that map the fork's first blocks with no gap.
+func (v *Volume) forkExtentsPrefix(cnid uint32, fork ForkData) ([]ExtentDescriptor, error) {
 	if cnid == extentsFileCNID {
 		return compactExtents(fork.Extents[:]), nil
 	}
-	return v.resolveForkExtentsFromFork(cnid, fork, extentKeyTypeData)
+	return v.resolveForkExtentsPrefix(cnid, fork, extentKeyTypeData)
 }
 
 // nodeReaderFor returns a function that reads B-tree node number n of a special
@@ -44,6 +56,39 @@ func (v *Volume) nodeReaderFor(cnid uint32, fork ForkData, nodeSize uint16) (fun
 	if err != nil {
 		return nil, err
 	}
+	return v.nodeReaderOver(cnid, exts, nodeSize)
+}
+
+// treeNodeReader is nodeReaderFor for a read of a whole tree, which reports
+// through sk a fault that leaves the tree's file with only some of its
+// extents, and reads on over the extents it has. A strict read stops on that
+// fault. A lenient one goes on, where refusing the tree cost it every node
+// those extents hold and handed back a loss its caller had asked to hear
+// about; and a lookup finds a record that lies there, or returns the fault
+// rather than [ErrNotFound]. A node past them fails to read and is reported
+// like any other node that does.
+//
+// A fault that names no place in the extents tree, a record the tree simply
+// does not hold among them, is returned as it is, in every mode.
+func (v *Volume) treeNodeReader(cnid uint32, fork ForkData, nodeSize uint16, sk *skipper) (func(uint32, []byte) error, error) {
+	if nodeSize == 0 {
+		return nil, &ParseError{Op: "node_reader", Offset: int64(cnid), Err: ErrInvalidBTreeNode}
+	}
+	exts, err := v.forkExtentsPrefix(cnid, fork)
+	if err != nil {
+		var se *SkipError
+		if !errors.As(err, &se) {
+			return nil, err
+		}
+		if err := sk.report("", se.At, se.Reason, se.Err); err != nil {
+			return nil, err
+		}
+	}
+	return v.nodeReaderOver(cnid, exts, nodeSize)
+}
+
+// nodeReaderOver reads B-tree node n of the special file cnid from exts.
+func (v *Volume) nodeReaderOver(cnid uint32, exts []ExtentDescriptor, nodeSize uint16) (func(uint32, []byte) error, error) {
 	if len(exts) == 0 {
 		return nil, &ParseError{Op: "node_reader", Offset: int64(cnid), Err: ErrMissingExtent}
 	}

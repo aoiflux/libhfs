@@ -3,7 +3,14 @@ package libhfs
 import (
 	"context"
 	"errors"
+	"fmt"
 )
+
+// errBrokenParentChain is why a path cannot be built for a node whose parent
+// chain loops, or reaches a thread record with no name: the volume does not
+// say where the node lives. It is corruption, and so a parent chain that loops
+// reports [ErrCorrupt] from [Volume.PathForCNID] as it always has.
+var errBrokenParentChain = fmt.Errorf("libhfs: parent chain does not reach the root: %w", ErrCorrupt)
 
 // walkPathMemoMax bounds the number of directory paths [Volume.WalkPaths] holds
 // at once. It is a variable so that a test can lower it and prove that eviction
@@ -109,7 +116,7 @@ func (v *Volume) pathUp(cnid uint32, memo *pathMemo) (string, error) {
 		}
 		if _, seen := visited[cur]; seen {
 			return v.failPath(cnid, chain, memo,
-				&ParseError{Op: "path_for_cnid", Offset: int64(cur), Err: ErrCorrupt})
+				&ParseError{Op: "path_for_cnid", Offset: int64(cur), Err: errBrokenParentChain})
 		}
 		visited[cur] = struct{}{}
 
@@ -136,6 +143,11 @@ func (v *Volume) pathUp(cnid uint32, memo *pathMemo) (string, error) {
 			// lookupCNIDRaw caches, so this is normally a cache hit rather
 			// than a second scan.
 			rec, lerr := v.lookupCNIDRaw(cur)
+			if lerr != nil && !errors.Is(lerr, ErrNotFound) {
+				// The record could not be searched for, which is not the same
+				// as its having no thread: say why.
+				return v.failPath(cnid, chain, memo, lerr)
+			}
 			if lerr != nil || rec.Name == "" {
 				return v.failPath(cnid, chain, memo, err)
 			}
@@ -143,7 +155,7 @@ func (v *Volume) pathUp(cnid uint32, memo *pathMemo) (string, error) {
 		}
 		if thr.Name == "" {
 			return v.failPath(cnid, chain, memo,
-				&ParseError{Op: "path_for_cnid", Offset: int64(cur), Err: ErrCorrupt})
+				&ParseError{Op: "path_for_cnid", Offset: int64(cur), Err: errBrokenParentChain})
 		}
 
 		names = append(names, thr.Name)
@@ -172,16 +184,30 @@ func (v *Volume) failPath(cnid uint32, chain []uint32, memo *pathMemo, err error
 }
 
 // dirPath returns the prefix a child of this directory should be appended to,
-// which is "" for the root so that a top-level child becomes "/name".
-func (v *Volume) dirPath(cnid uint32, memo *pathMemo) (string, bool) {
+// which is "" for the root so that a top-level child becomes "/name", or why
+// there is none.
+func (v *Volume) dirPath(cnid uint32, memo *pathMemo) (string, error) {
 	if cnid == rootFolderCNID {
-		return "", true
+		return "", nil
 	}
-	p, err := v.pathUp(cnid, memo)
-	if err != nil {
-		return "", false
+	return v.pathUp(cnid, memo)
+}
+
+// pathFaultReason sorts the reasons a path could not be built. A parent chain
+// that ends at a missing thread, or loops, is an orphan: the volume is sound
+// and simply does not place the node. Anything else means part of the catalog
+// could not be read, so the node's place in it is lost, not absent.
+func pathFaultReason(err error) SkipReason {
+	var se *SkipError
+	switch {
+	case errors.As(err, &se):
+		return se.Reason
+	case errors.Is(err, errTwoAnswers):
+		return SkipBadRecord
+	case errors.Is(err, ErrNotFound), errors.Is(err, errBrokenParentChain):
+		return SkipOrphan
 	}
-	return p, true
+	return SkipReadError
 }
 
 // PathRecord pairs a catalog record with the path it occupies.
@@ -210,7 +236,9 @@ type PathRecord struct {
 // empty path. Suppressing it would hide exactly the damage an examiner is
 // looking for, and inventing a path for it would be a claim the volume does not
 // support; [CatalogRecord.ParentCNID] says where the record believed it lived.
-// The condition is recorded through [Volume.Anomalies].
+// The condition is recorded through [Volume.Anomalies]. A parent chain that
+// could not be followed because part of the catalog could not be read is not
+// an orphan: the walk stops with a [*SkipError].
 //
 // Hard links are not resolved, matching [Volume.WalkCatalog]: a link is
 // reported at its own path with its own record. Call [Volume.OpenCNID] on the
@@ -221,68 +249,47 @@ type PathRecord struct {
 // the memory both scale with the number of directories rather than the number
 // of files.
 //
-// On a damaged catalog this walk steps over what it cannot read and still
-// returns nil: a record that does not decode, a record or a whole leaf whose
-// slot or key is unusable, and every leaf past a cycle or a broken link in the
-// leaf chain. Each is recorded through [Volume.Anomalies], which keeps one
-// entry per kind of fault, so nothing here says how much was lost; an
-// unreadable leaf ends the walk with an error. A caller that must know what an
-// inventory is missing, or must refuse an incomplete one, wants
-// [Volume.WalkPathsWithOptions].
+// On a damaged catalog this walk stops at the first thing it cannot read, and
+// returns a [*SkipError] saying what and where: it never steps over a record
+// and returns nil. Faults it recovers from without losing anything, a leaf
+// chain that disagrees with the index or loops, are recorded through
+// [Volume.Anomalies]. It is [Volume.WalkPathsWithOptions] with zero options; a
+// caller that would rather inventory what can be read, and hear about each
+// omission, sets [WalkOptions.OnSkip] there.
 func (v *Volume) WalkPaths(cb func(path string, rec CatalogRecord) error) error {
 	if cb == nil {
 		return nil
 	}
-
-	memo := newPathMemo(walkPathMemoMax)
-	memo.put(rootFolderCNID, pathMemoEntry{path: ""})
-
-	err := v.walkCatalogLeafChain(func(key CatalogKey, payload []byte) error {
-		rec, err := v.decodeCatalogRecord(key, payload)
-		if err != nil {
-			v.noteDecodeFailure("catalog_decode", key.ParentCNID)
-			return nil
-		}
-		path, ok := v.placeRecord(rec, memo)
-		if !ok {
-			return nil
-		}
-		return cb(path, rec)
-	})
-	return endWalk(err)
+	return v.WalkPathsWithOptions(context.Background(), WalkOptions{}, cb)
 }
 
-// placeRecord returns the path WalkPaths reports a record at, or false for a
-// record it does not report: a thread record, or one with no name.
-//
-// The walks with options place records through this too, so that on a sound
-// volume they cannot drift from WalkPaths.
-func (v *Volume) placeRecord(rec CatalogRecord, memo *pathMemo) (string, bool) {
+// placeRecord returns the path WalkPaths reports a record at, whether it
+// reports the record at all (not a thread record, or one with no name), and
+// why the path could not be resolved when it could not.
+func (v *Volume) placeRecord(rec CatalogRecord, memo *pathMemo) (string, bool, error) {
 	if rec.Type != CatalogRecordFolder && rec.Type != CatalogRecordFile {
-		return "", false
+		return "", false, nil
 	}
 	// The root is checked before the empty-name filter: its path is "/"
 	// whatever name the catalog stores for it, and classic HFS volumes
 	// routinely store none.
 	if rec.CNID == rootFolderCNID {
-		return "/", true
+		return "/", true, nil
 	}
 	if rec.Name == "" {
-		return "", false
+		return "", false, nil
 	}
 
-	base, ok := v.dirPath(rec.ParentCNID, memo)
-	if !ok {
-		v.noteAnomaly("walk_path", int64(rec.ParentCNID),
-			"record's parent chain does not reach the root")
-		return "", true
+	base, err := v.dirPath(rec.ParentCNID, memo)
+	if err != nil {
+		return "", true, err
 	}
 
 	path := base + "/" + rec.Name
 	if rec.IsDirectory() {
 		memo.put(rec.CNID, pathMemoEntry{path: path})
 	}
-	return path, true
+	return path, true, nil
 }
 
 // WalkPathsContext is [Volume.WalkPaths] with cancellation.
@@ -294,15 +301,7 @@ func (v *Volume) WalkPathsContext(ctx context.Context, cb func(path string, rec 
 	if cb == nil {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return v.WalkPaths(func(path string, rec CatalogRecord) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return cb(path, rec)
-	})
+	return v.WalkPathsWithOptions(ctx, WalkOptions{}, cb)
 }
 
 // PathRecords returns every live file and folder with its path, the

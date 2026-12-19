@@ -15,10 +15,16 @@ var (
 	ErrInvalidBTreeNode  = errors.New("libhfs: invalid btree node")
 	ErrInvalidBTreeKey   = errors.New("libhfs: invalid btree key")
 	ErrMissingExtent     = errors.New("libhfs: missing extent data")
-	ErrNotFound          = errors.New("libhfs: not found")
-	ErrNotFile           = errors.New("libhfs: record is not a file")
-	ErrNotDir            = errors.New("libhfs: record is not a directory")
-	ErrInvalidOffset     = errors.New("libhfs: invalid read offset")
+
+	// ErrNotFound means a lookup completed its search and found nothing. A
+	// search that could not read or decode part of what could have held its
+	// target does not return it: it returns a [*SkipError] for that part, so a
+	// caller can tell "absent" from "could not look".
+	ErrNotFound = errors.New("libhfs: not found")
+
+	ErrNotFile       = errors.New("libhfs: record is not a file")
+	ErrNotDir        = errors.New("libhfs: record is not a directory")
+	ErrInvalidOffset = errors.New("libhfs: invalid read offset")
 )
 
 // ErrStopWalk ends a walk early.

@@ -10,7 +10,11 @@ import (
 // ReportVersion is the schema version stamped into every [Report]. It changes
 // when a field changes meaning or disappears, so a consumer can refuse a
 // document it does not understand rather than misread one.
-const ReportVersion = 1
+//
+// Version 2 added [Report.Skips]. Without it a version 1 document could leave a
+// file out, or a name empty, with nothing to say why, so a consumer that
+// trusts a document to be whole must not read version 2 as version 1.
+const ReportVersion = 2
 
 // LibraryVersion is the release of this package stamped into every [Report].
 //
@@ -73,9 +77,10 @@ type Report struct {
 	//
 	// They are read from the volume rather than collected by the report, so
 	// they cover everything since [Open] — including whatever a caller's own
-	// earlier reads provoked — not only what building the report found. A
-	// report built without a file listing walks much less of the volume and so
-	// contributes correspondingly little of its own.
+	// earlier reads provoked — not only what building the report found. What
+	// the report itself could not read is in Skips, not here; what lands here
+	// from building it are faults that lost it nothing, such as a lookup that
+	// had to read the whole catalog to find what an index should have found.
 	Anomalies    []Anomaly `json:"anomalies"`
 	AnomalyTotal int       `json:"anomaly_total"`
 
@@ -84,6 +89,96 @@ type Report struct {
 	// end of the catalog.
 	Files          []FileSummary `json:"files"`
 	FilesTruncated bool          `json:"files_truncated"`
+
+	// Skips lists everything the report could not read, in the order it met
+	// them: the volume's own fields first, then the file listing. It is never
+	// null, so an empty list says in so many words that nothing was skipped.
+	//
+	// A report is built when a volume is damaged as much as when it is sound,
+	// so it does not stop at a fault. What it could not read it leaves out, or
+	// lists as far as it could read it, and says so here. Faults listed here
+	// are not also recorded in [Report.Anomalies].
+	Skips []SkipSummary `json:"skips"`
+}
+
+// Where a [SkipSummary] was met.
+const (
+	// SkipSourceVolumeName: [VolumeSummary.Name] is empty because the name
+	// could not be read. A volume that records no name is not a skip.
+	SkipSourceVolumeName = "volume_name"
+
+	// SkipSourceFiles: the file listing stepped over part of the catalog. What
+	// that part held is not listed. See [WalkOptions.OnSkip] for what each
+	// reason costs.
+	SkipSourceFiles = "files"
+
+	// SkipSourceFileCompression: the file at Path is listed, but whether it is
+	// compressed could not be read, so its Compressed, CompressionType and Size
+	// are as the catalog records them. For a compressed file that is
+	// uncompressed and empty, which is not the file.
+	SkipSourceFileCompression = "file_compression"
+)
+
+// SkipSummary is one thing a [Report] could not read: a [SkipError], or an
+// OnSkip call, as a document.
+type SkipSummary struct {
+	// Source is where the report met it: one of the SkipSource constants.
+	Source string `json:"source"`
+
+	// Path is the file it concerns, when there is one.
+	Path string `json:"path"`
+
+	// Tree, and the fields after it, are [SkipLocation]'s. Tree is empty when
+	// the fault names no place on the volume, and the location fields then
+	// mean nothing. Record is -1 for a whole node.
+	Tree       string `json:"tree"`
+	Node       uint32 `json:"node"`
+	Index      bool   `json:"index"`
+	Record     int    `json:"record"`
+	Block      uint32 `json:"block"`
+	Name       string `json:"name"`
+	CNID       uint32 `json:"cnid"`
+	ParentLow  uint32 `json:"parent_low"`
+	ParentHigh uint32 `json:"parent_high"`
+
+	// Reason is the [SkipReason]. For a fault that names no place, it is
+	// decode-error when the error says the volume is damaged ([IsCorrupt]) and
+	// read-error otherwise.
+	Reason string `json:"reason"`
+
+	// Error is the underlying error's text.
+	Error string `json:"error"`
+}
+
+// skipSummary turns a fault into a SkipSummary. err may be a [*SkipError],
+// whose location and reason it takes, or any other error.
+func skipSummary(source, path string, cnid uint32, err error) SkipSummary {
+	var se *SkipError
+	if errors.As(err, &se) {
+		s := skipAt(source, path, se.At, se.Reason, se.Err)
+		if s.CNID == 0 {
+			s.CNID = cnid
+		}
+		return s
+	}
+	reason := SkipReadError
+	if IsCorrupt(err) {
+		reason = SkipDecodeError
+	}
+	return SkipSummary{Source: source, Path: path, CNID: cnid, Record: wholeNode, Reason: string(reason), Error: err.Error()}
+}
+
+func skipAt(source, path string, at SkipLocation, reason SkipReason, err error) SkipSummary {
+	s := SkipSummary{
+		Source: source, Path: path,
+		Tree: at.Tree.String(), Node: at.Node, Index: at.Index, Record: at.Record, Block: at.Block,
+		Name: at.Name, CNID: at.CNID, ParentLow: at.ParentLow, ParentHigh: at.ParentHigh,
+		Reason: string(reason),
+	}
+	if err != nil {
+		s.Error = err.Error()
+	}
+	return s
 }
 
 // VolumeSummary is the volume's identity and geometry.
@@ -216,6 +311,10 @@ var errReportFull = errors.New("libhfs: report file limit reached")
 // See [Report] for what it contains and how to read it, and [ReportOptions] for
 // what it costs. This package does not marshal the result; the caller does,
 // with encoding/json or anything else.
+//
+// What it cannot read it lists in [Report.Skips] rather than failing on: a
+// report is wanted most from a damaged volume. It fails only for a nil volume
+// or a cancelled context.
 func (v *Volume) Report(opts *ReportOptions) (Report, error) {
 	return v.ReportContext(context.Background(), opts)
 }
@@ -244,26 +343,29 @@ func (v *Volume) ReportContext(ctx context.Context, opts *ReportOptions) (Report
 		SchemaVersion:  ReportVersion,
 		LibraryVersion: LibraryVersion,
 		Generated:      time.Now().UTC(),
-		Volume:         v.volumeSummary(),
 		Capabilities:   v.Capabilities(),
+		Skips:          []SkipSummary{},
 	}
+	rep.Volume, rep.Skips = v.volumeSummary(rep.Skips)
 
 	if cfg.IncludeFiles {
-		files, truncated, err := v.fileSummaries(ctx, cfg)
+		files, truncated, skips, err := v.fileSummaries(ctx, cfg, rep.Skips)
 		if err != nil {
 			return Report{}, err
 		}
 		rep.Files = files
 		rep.FilesTruncated = truncated
+		rep.Skips = skips
 	}
 
-	// Read the anomalies last: the file listing is what provokes most of them.
+	// Read the anomalies last, so that they include what building the report
+	// provoked.
 	rep.Anomalies = v.Anomalies()
 	rep.AnomalyTotal = v.AnomalyCount()
 	return rep, nil
 }
 
-func (v *Volume) volumeSummary() VolumeSummary {
+func (v *Volume) volumeSummary(skips []SkipSummary) (VolumeSummary, []SkipSummary) {
 	hdr := v.header
 	caps := v.Capabilities()
 
@@ -286,6 +388,8 @@ func (v *Volume) volumeSummary() VolumeSummary {
 		Checked:       headerTime(hdr.CheckedTime),
 	}
 
+	// The identifier is read from the volume header Open has already read, so
+	// its only failure is a volume that carries none.
 	if id, err := v.VolumeIdentifier(); err == nil {
 		out.Identifier = id.String()
 		out.UUID = id.UUID()
@@ -293,20 +397,28 @@ func (v *Volume) volumeSummary() VolumeSummary {
 	// A volume with no readable name still gets a report: the name is how a
 	// reader recognises the volume, but it is not what the report is for, and
 	// a damaged catalog is the case where the rest of these numbers matter
-	// most.
-	if name, err := v.VolumeName(); err == nil {
+	// most. Why it is empty is listed, unless the volume simply has none.
+	name, err := v.VolumeName()
+	switch {
+	case err == nil:
 		out.Name = name
+	case !errors.Is(err, ErrNotFound):
+		skips = append(skips, skipSummary(SkipSourceVolumeName, "", 0, err))
 	}
-	return out
+	return out, skips
 }
 
-func (v *Volume) fileSummaries(ctx context.Context, cfg ReportOptions) ([]FileSummary, bool, error) {
+func (v *Volume) fileSummaries(ctx context.Context, cfg ReportOptions, skips []SkipSummary) ([]FileSummary, bool, []SkipSummary, error) {
 	var (
 		out       []FileSummary
 		truncated bool
 	)
 
-	err := v.WalkPathsContext(ctx, func(path string, rec CatalogRecord) error {
+	opts := WalkOptions{OnSkip: func(path string, at SkipLocation, reason SkipReason, err error) error {
+		skips = append(skips, skipAt(SkipSourceFiles, path, at, reason, err))
+		return nil
+	}}
+	err := v.WalkPathsWithOptions(ctx, opts, func(path string, rec CatalogRecord) error {
 		system := isSystemFile(rec.Name)
 		if system && !cfg.IncludeSystemFiles {
 			return nil
@@ -322,13 +434,25 @@ func (v *Volume) fileSummaries(ctx context.Context, cfg ReportOptions) ([]FileSu
 		// artefact meant to be quotable. It costs an attribute lookup only for
 		// a file whose data fork is empty; hydrateCompressedRecord returns
 		// immediately for anything else.
-		out = append(out, fileSummary(path, v.hydrateCompressedRecord(rec), system))
+		hydrated, err := v.hydrateCompressedRecord(rec)
+		if err != nil {
+			skips = append(skips, skipSummary(SkipSourceFileCompression, path, rec.CNID, err))
+			hydrated = rec
+		}
+		out = append(out, fileSummary(path, hydrated, system))
 		return nil
 	})
 	if err != nil && !errors.Is(err, errReportFull) {
-		return nil, false, err
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, nil, cerr
+		}
+		// Every fault inside the catalog went to OnSkip, so this is one the
+		// walk could not start past, such as a catalog header that cannot be
+		// read. The report is still worth having, and says why its listing is
+		// empty.
+		skips = append(skips, skipSummary(SkipSourceFiles, "", 0, err))
 	}
-	return out, truncated, nil
+	return out, truncated, skips, nil
 }
 
 func fileSummary(path string, rec CatalogRecord, system bool) FileSummary {

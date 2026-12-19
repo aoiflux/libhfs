@@ -81,11 +81,6 @@ func (v *Volume) Capabilities() Capabilities {
 	// decmpfs stores its metadata in an extended attribute, so compression is
 	// only possible where attributes are.
 	caps.Compression = caps.ExtendedAttributes
-
-	if v.kind == KindHFSX {
-		if hdr, err := v.CatalogBTreeHeader(); err == nil {
-			caps.CaseSensitive = hdr.CompType == btreeCompTypeSensitive
-		}
-	}
+	caps.CaseSensitive = v.caseSensitive
 	return caps
 }

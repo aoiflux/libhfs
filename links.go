@@ -21,6 +21,14 @@ const (
 	// UTF-16 decoder renders.
 	dirLinkDirNameSub = "HFS+ Private Directory Data"
 
+	// privateDataDirName and dirLinkDirName are the two stores' names exactly
+	// as TN1150 and Apple's kernel give them: HFSPLUSMETADATAFOLDER with its
+	// four leading NULs, HFSPLUS_DIR_METADATA_FOLDER with its trailing carriage
+	// return. A folder with one of these names is that store; the substrings
+	// above stand in only on a volume that has no such folder.
+	privateDataDirName = "\x00\x00\x00\x00HFS+ Private Data"
+	dirLinkDirName     = ".HFS+ Private Directory Data\r"
+
 	// inodeNamePrefix and dirInodeNamePrefix are HFS_INODE_PREFIX and
 	// HFS_DIRINODE_PREFIX. Each is followed by the link reference in decimal
 	// with no leading zeros — "iNode4711", "dir_555".

@@ -116,18 +116,47 @@ func buildOrphanedDirImage(t *testing.T) ([]byte, uint32) {
 	img := buildValidCatalogImage(t)
 	orphanParent := validTreeDirCNID(0)
 
-	corruptRecord := func(key []byte, what string) {
-		t.Helper()
-		idx := bytes.Index(img, key)
-		if idx < 0 {
-			t.Fatalf("could not locate the %s in the fixture", what)
-		}
-		binary.BigEndian.PutUint16(img[idx+len(key):idx+len(key)+2], 0xFFFF)
-	}
-	corruptRecord(buildCatalogKey(rootFolderCNID, validTreeDirName(0)), "directory record")
-	corruptRecord(buildCatalogKey(orphanParent, ""), "directory thread record")
+	corruptLeafRecordType(t, img, buildCatalogKey(rootFolderCNID, validTreeDirName(0)), "directory record")
+	corruptLeafRecordType(t, img, buildCatalogKey(orphanParent, ""), "directory thread record")
 
 	return img, orphanParent
+}
+
+// corruptLeafRecordType gives the leaf record filed under key a type no decoder
+// accepts. A key that is also the first key of a leaf appears in the index
+// node too, ahead of the leaves in the image, so the leaf's copy is the last
+// one: overwriting the first instead corrupts an index pointer, which is other
+// damage than the fixture means to do.
+func corruptLeafRecordType(tb testing.TB, img, key []byte, what string) {
+	tb.Helper()
+	idx := bytes.LastIndex(img, key)
+	if idx < 0 {
+		tb.Fatalf("could not locate the %s in the fixture", what)
+	}
+	binary.BigEndian.PutUint16(img[idx+len(key):idx+len(key)+2], 0xFFFF)
+}
+
+// walkPathsLenient runs the paths walk in lenient mode, collecting every skip.
+func walkPathsLenient(vol *Volume, cb func(path string, rec CatalogRecord) error) ([]skipCall, error) {
+	var skips []skipCall
+	err := vol.WalkPathsWithOptions(context.Background(), WalkOptions{
+		OnSkip: func(p string, at SkipLocation, reason SkipReason, err error) error {
+			skips = append(skips, skipCall{p, at, reason, err})
+			return nil
+		},
+	}, cb)
+	return skips, err
+}
+
+// skippedCNIDs is the set of record CNIDs the skips name.
+func skippedCNIDs(skips []skipCall) map[uint32]SkipReason {
+	out := make(map[uint32]SkipReason)
+	for _, s := range skips {
+		if s.at.CNID != 0 {
+			out[s.at.CNID] = s.reason
+		}
+	}
+	return out
 }
 
 // TestWalkPathsEmitsOrphans covers the forensic case: a directory whose thread
@@ -141,35 +170,46 @@ func TestWalkPathsEmitsOrphans(t *testing.T) {
 		t.Fatalf("Open failed: %v", err)
 	}
 
-	orphans := 0
-	err = vol.WalkPaths(func(path string, rec CatalogRecord) error {
+	// The directory's record and thread do not decode, so a walk that must
+	// deliver everything refuses the volume.
+	var se *SkipError
+	if err := vol.WalkPaths(func(string, CatalogRecord) error { return nil }); !errors.As(err, &se) {
+		t.Fatalf("WalkPaths returned %v, want a *SkipError", err)
+	}
+
+	// A walk that inventories what it can delivers every child, with no path,
+	// and says of each why it has none.
+	orphans := map[uint32]bool{}
+	skips, err := walkPathsLenient(vol, func(path string, rec CatalogRecord) error {
 		if rec.ParentCNID == orphanParent {
 			if path != "" {
 				t.Fatalf("orphan CNID %d got path %q, want the empty string", rec.CNID, path)
 			}
-			orphans++
+			orphans[rec.CNID] = true
 		}
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("WalkPaths failed: %v", err)
+		t.Fatalf("lenient walk failed: %v", err)
 	}
-
-	if orphans != validTreeFilesPerDir {
-		t.Fatalf("emitted %d orphaned children, want %d", orphans, validTreeFilesPerDir)
+	if len(orphans) != validTreeFilesPerDir {
+		t.Fatalf("emitted %d orphaned children, want %d", len(orphans), validTreeFilesPerDir)
 	}
-	if vol.AnomalyCount() == 0 {
-		t.Fatal("an unreachable parent chain was not recorded as an anomaly")
-	}
-
-	var found bool
-	for _, a := range vol.Anomalies() {
-		if a.Op == "walk_path" {
-			found = true
+	// The thread is there and does not decode, which is damage: the children
+	// are lost to their place in the tree, not orphans of a sound volume.
+	reported := skippedCNIDs(skips)
+	for cnid := range orphans {
+		reason, ok := reported[cnid]
+		if !ok {
+			t.Errorf("CNID %d was delivered with no path and no report of why: %+v", cnid, skips)
+			continue
+		}
+		if reason != SkipDecodeError {
+			t.Errorf("CNID %d was reported as %s, want %s: its directory's thread did not decode", cnid, reason, SkipDecodeError)
 		}
 	}
-	if !found {
-		t.Fatalf("no walk_path anomaly recorded: %#v", vol.Anomalies())
+	if vol.AnomalyCount() != 0 {
+		t.Errorf("a walk with OnSkip recorded anomalies on the Volume: %+v", vol.Anomalies())
 	}
 }
 
@@ -194,7 +234,7 @@ func TestWalkPathsOnDamagedVolumeMatchesPathForCNID(t *testing.T) {
 	}
 
 	placed, orphans := 0, 0
-	err = vol.WalkPaths(func(path string, rec CatalogRecord) error {
+	_, err = walkPathsLenient(vol, func(path string, rec CatalogRecord) error {
 		if rec.ParentCNID == orphanParent {
 			orphans++
 			return nil
@@ -533,6 +573,13 @@ const (
 // climb that is several levels deep to fail part-way up.
 func buildMovedDirImage(tb testing.TB, breakOuter bool) []byte {
 	tb.Helper()
+	return buildMovedDirImageWith(tb, breakOuter, nil)
+}
+
+// buildMovedDirImageWith is buildMovedDirImage with its catalog entries passed
+// through edit before they are packed.
+func buildMovedDirImageWith(tb testing.TB, breakOuter bool, edit func([]catalogEntry) []catalogEntry) []byte {
+	tb.Helper()
 
 	const (
 		nodeSize       = uint16(2048)
@@ -552,20 +599,15 @@ func buildMovedDirImage(tb testing.TB, breakOuter bool) []byte {
 		{buildCatalogKey(movedOuterCNID, "middle"), buildFolderRecord(movedMidCNID, 1)},
 		{buildCatalogKey(movedFileCNID, ""), buildThreadRecord(catalogRecordFileThread, movedInnerCNID, movedFileName)},
 	}
+	if edit != nil {
+		entries = edit(entries)
+	}
 
 	img := layoutCatalogImage(packCatalogTree(tb, entries, nodeSize, recordsPerLeaf))
 
 	if breakOuter {
-		corrupt := func(key []byte, what string) {
-			tb.Helper()
-			idx := bytes.Index(img, key)
-			if idx < 0 {
-				tb.Fatalf("could not locate the %s in the fixture", what)
-			}
-			binary.BigEndian.PutUint16(img[idx+len(key):idx+len(key)+2], 0xFFFF)
-		}
-		corrupt(buildCatalogKey(rootFolderCNID, "outer"), "outer directory record")
-		corrupt(buildCatalogKey(movedOuterCNID, ""), "outer directory thread record")
+		corruptLeafRecordType(tb, img, buildCatalogKey(rootFolderCNID, "outer"), "outer directory record")
+		corruptLeafRecordType(tb, img, buildCatalogKey(movedOuterCNID, ""), "outer directory thread record")
 	}
 	return img
 }
@@ -627,13 +669,14 @@ func TestWalkPathsFailedClimbReportsEveryDescendant(t *testing.T) {
 	}
 
 	got := map[uint32]string{}
-	err = vol.WalkPaths(func(path string, rec CatalogRecord) error {
+	skips, err := walkPathsLenient(vol, func(path string, rec CatalogRecord) error {
 		got[rec.CNID] = path
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("WalkPaths failed: %v", err)
+		t.Fatalf("lenient walk failed: %v", err)
 	}
+	reported := skippedCNIDs(skips)
 
 	// The outer directory's own record is destroyed, so it is never emitted.
 	// Everything beneath it is emitted with no path.
@@ -647,11 +690,11 @@ func TestWalkPathsFailedClimbReportsEveryDescendant(t *testing.T) {
 			t.Errorf("CNID %d got path %q, want the empty string: its chain does not reach the root",
 				cnid, path)
 		}
+		if _, ok := reported[cnid]; !ok {
+			t.Errorf("CNID %d was delivered with no path and no report of why: %+v", cnid, skips)
+		}
 	}
 	if got[rootFolderCNID] != "/" {
 		t.Errorf("the root got %q, want %q", got[rootFolderCNID], "/")
-	}
-	if vol.AnomalyCount() == 0 {
-		t.Error("an unreachable parent chain was not recorded as an anomaly")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 )
@@ -46,8 +47,10 @@ var ErrUnsupportedCompression = errors.New("libhfs: unsupported decmpfs compress
 // Decompressor decodes one decmpfs chunk.
 //
 // Implementations must write the decompressed bytes to dst and return how many
-// were written. dst is sized to the chunk's expected uncompressed length, so an
-// implementation that would exceed it should return an error rather than
+// were written. dst is sized to the chunk's uncompressed length, which the file
+// records, so any count but len(dst) is an error: fewer would make a shorter
+// file than the volume holds, and more cannot have been written to dst. An
+// implementation whose output would not fit should return an error rather than
 // reallocating.
 type Decompressor interface {
 	Decompress(dst, src []byte) (int, error)
@@ -160,38 +163,61 @@ func parseDecmpfsHeader(attr []byte) (decmpfsHeader, bool) {
 	}, true
 }
 
+// decmpfsStoredChunk leads a zlib-type chunk that is stored, not deflated.
+// It is not part of the zlib format: Apple uses it so incompressible data can
+// be stored without expansion, and a decoder that hands such a chunk to zlib
+// gets an error rather than the data.
+const decmpfsStoredChunk = 0x0F
+
 // inflateZlib decompresses a zlib stream, or returns the bytes unchanged when
-// the stream is stored rather than deflated.
-//
-// A leading byte of 0x0F marks an uncompressed chunk. That is not part of the
-// zlib format: Apple uses it so incompressible data can be stored without
-// expansion, and a decoder that hands such a chunk to zlib gets an error rather
-// than the data.
+// the stream is stored rather than deflated. Output longer than maxOut is an
+// error: it is more than the file holds, and cutting it down would return a
+// file the volume does not.
 func inflateZlib(src []byte, maxOut int) ([]byte, error) {
 	if len(src) == 0 {
 		return nil, &ParseError{Op: "decmpfs_zlib", Offset: 0, Err: ErrCorrupt}
 	}
-	if src[0] == 0x0F {
+	if src[0] == decmpfsStoredChunk {
 		out := src[1:]
 		if len(out) > maxOut {
-			out = out[:maxOut]
+			return nil, &ParseError{Op: "decmpfs_zlib", Offset: int64(len(out)), Err: ErrCorrupt}
 		}
 		return append([]byte(nil), out...), nil
 	}
 
 	zr, err := zlib.NewReader(bytes.NewReader(src))
 	if err != nil {
-		return nil, &ParseError{Op: "decmpfs_zlib", Offset: 0, Err: ErrCorrupt}
+		return nil, &ParseError{Op: "decmpfs_zlib", Offset: 0, Err: fmt.Errorf("%w: %w", ErrCorrupt, err)}
 	}
 	defer zr.Close()
 
-	// Bound the read so a corrupt stream claiming to expand enormously cannot
-	// exhaust memory.
-	out, err := io.ReadAll(io.LimitReader(zr, int64(maxOut)))
+	// One byte past the bound: a stream that reaches it expands past what the
+	// file holds, and one that ends before it is read to its end, which is
+	// where the reader checks the stream's Adler-32. The bound also keeps a
+	// stream claiming to expand enormously from exhausting memory.
+	out, err := io.ReadAll(io.LimitReader(zr, int64(maxOut)+1))
 	if err != nil {
-		return nil, &ParseError{Op: "decmpfs_zlib", Offset: 0, Err: ErrCorrupt}
+		return nil, &ParseError{Op: "decmpfs_zlib", Offset: int64(len(out)), Err: fmt.Errorf("%w: %w", ErrCorrupt, err)}
+	}
+	if len(out) > maxOut {
+		return nil, &ParseError{Op: "decmpfs_zlib", Offset: int64(maxOut), Err: ErrCorrupt}
 	}
 	return out, nil
+}
+
+// runCodec decodes one payload of want bytes with a registered codec, whose
+// count is checked rather than trusted.
+func runCodec(d Decompressor, op string, src []byte, want int) ([]byte, error) {
+	dst := make([]byte, want)
+	n, err := d.Decompress(dst, src)
+	if err != nil {
+		return nil, &ParseError{Op: op, Offset: 0, Err: fmt.Errorf("%w: %w", ErrCorrupt, err)}
+	}
+	if n != want {
+		return nil, &ParseError{Op: op, Offset: int64(n),
+			Err: fmt.Errorf("%w: codec returned %d bytes, want %d", ErrCorrupt, n, want)}
+	}
+	return dst, nil
 }
 
 // decodeInlinePayload decompresses a payload held in the attribute itself.
@@ -220,12 +246,7 @@ func (v *Volume) decodeInlinePayload(h decmpfsHeader, raw []byte) ([]byte, error
 	}
 
 	if d, ok := v.lookupDecompressor(h.CompressionType); ok {
-		dst := make([]byte, size)
-		n, err := d.Decompress(dst, raw)
-		if err != nil {
-			return nil, &ParseError{Op: "decmpfs_inline", Offset: 0, Err: err}
-		}
-		return dst[:n], nil
+		return runCodec(d, "decmpfs_inline", raw, size)
 	}
 	return nil, unsupportedCompression(h.CompressionType)
 }
@@ -243,7 +264,7 @@ func unsupportedCompression(t uint32) error {
 // offsets are relative to the start of the chunk-count field.
 //
 // Every chunk decompresses to 64 KiB except the last, which holds the
-// remainder.
+// remainder, and a chunk that decodes to any other length is an error.
 func (v *Volume) decodeResourceForkPayload(h decmpfsHeader, rec CatalogRecord) ([]byte, error) {
 	if err := v.checkAlloc("decmpfs_fork", int64(h.UncompressedSize)); err != nil {
 		return nil, err
@@ -254,10 +275,8 @@ func (v *Volume) decodeResourceForkPayload(h decmpfsHeader, rec CatalogRecord) (
 	case CompressionZlibFork:
 		chunkCodec = inflateZlib
 	case CompressionRawFork:
-		chunkCodec = func(src []byte, maxOut int) ([]byte, error) {
-			if len(src) > maxOut {
-				src = src[:maxOut]
-			}
+		// The chunk is the data; decodeDecmpfsResourceFork checks its length.
+		chunkCodec = func(src []byte, _ int) ([]byte, error) {
 			return append([]byte(nil), src...), nil
 		}
 	default:
@@ -265,13 +284,8 @@ func (v *Volume) decodeResourceForkPayload(h decmpfsHeader, rec CatalogRecord) (
 		if !ok {
 			return nil, unsupportedCompression(h.CompressionType)
 		}
-		chunkCodec = func(src []byte, maxOut int) ([]byte, error) {
-			dst := make([]byte, maxOut)
-			n, err := d.Decompress(dst, src)
-			if err != nil {
-				return nil, err
-			}
-			return dst[:n], nil
+		chunkCodec = func(src []byte, want int) ([]byte, error) {
+			return runCodec(d, "decmpfs_fork_chunk", src, want)
 		}
 	}
 
@@ -293,41 +307,36 @@ func (v *Volume) decodeResourceForkPayload(h decmpfsHeader, rec CatalogRecord) (
 // decodeDecmpfsResourceFork parses the chunk table and decompresses each chunk.
 // Split out from the volume so it can be tested directly against a fork image.
 func decodeDecmpfsResourceFork(raw []byte, uncompressedSize uint64, codec func([]byte, int) ([]byte, error)) ([]byte, error) {
-	if len(raw) < resourceHeaderSize+8 {
+	if len(raw) < resourceHeaderSize+chunkTableLengthSize+chunkCountSize {
 		return nil, &ParseError{Op: "decmpfs_fork", Offset: int64(len(raw)), Err: ErrCorrupt}
 	}
 
 	// The resource-fork header's first word is the offset of the resource data.
+	// One that is zero or outside the fork is damage. Reading the conventional
+	// 0x100 instead would decode whatever happens to be there as the file.
 	dataOffset := int64(be32(raw[resourceDataOffsetField : resourceDataOffsetField+resourceDataOffsetSize]))
-	if dataOffset <= 0 || dataOffset+8 > int64(len(raw)) {
-		// Fall back to the conventional 0x100 when the header is unhelpful.
-		dataOffset = resourceHeaderSize
-	}
-	if dataOffset+8 > int64(len(raw)) {
+	if dataOffset == 0 || dataOffset+chunkTableLengthSize+chunkCountSize > int64(len(raw)) {
 		return nil, &ParseError{Op: "decmpfs_fork", Offset: dataOffset, Err: ErrCorrupt}
 	}
 
 	// A big-endian length precedes the chunk table; the table itself, and every
 	// offset in it, are relative to the start of the chunk count.
-	tableBase := dataOffset + 4
-	if tableBase+4 > int64(len(raw)) {
-		return nil, &ParseError{Op: "decmpfs_fork", Offset: tableBase, Err: ErrCorrupt}
-	}
-	numChunks := int64(binary.LittleEndian.Uint32(raw[tableBase : tableBase+4]))
+	tableBase := dataOffset + chunkTableLengthSize
+	numChunks := int64(binary.LittleEndian.Uint32(raw[tableBase : tableBase+chunkCountSize]))
 
 	wantChunks := int64((uncompressedSize + decmpfsChunkSize - 1) / decmpfsChunkSize)
 	if numChunks <= 0 || numChunks != wantChunks {
 		return nil, &ParseError{Op: "decmpfs_fork_chunks", Offset: numChunks, Err: ErrCorrupt}
 	}
-	if tableBase+4+numChunks*8 > int64(len(raw)) {
+	if tableBase+chunkCountSize+numChunks*chunkEntrySize > int64(len(raw)) {
 		return nil, &ParseError{Op: "decmpfs_fork_table", Offset: numChunks, Err: ErrCorrupt}
 	}
 
 	out := make([]byte, 0, uncompressedSize)
 	for i := int64(0); i < numChunks; i++ {
-		entry := tableBase + 4 + i*8
-		chunkOff := tableBase + int64(binary.LittleEndian.Uint32(raw[entry:entry+4]))
-		chunkLen := int64(binary.LittleEndian.Uint32(raw[entry+4 : entry+8]))
+		entry := tableBase + chunkCountSize + i*chunkEntrySize
+		chunkOff := tableBase + int64(binary.LittleEndian.Uint32(raw[entry:entry+chunkEntryFieldSize]))
+		chunkLen := int64(binary.LittleEndian.Uint32(raw[entry+chunkEntryFieldSize : entry+chunkEntrySize]))
 
 		if chunkOff < 0 || chunkLen < 0 || chunkOff+chunkLen > int64(len(raw)) {
 			return nil, &ParseError{Op: "decmpfs_fork_chunk", Offset: chunkOff, Err: ErrCorrupt}
@@ -343,7 +352,11 @@ func decodeDecmpfsResourceFork(raw []byte, uncompressedSize uint64, codec func([
 
 		chunk, err := codec(raw[chunkOff:chunkOff+chunkLen], want)
 		if err != nil {
-			return nil, &ParseError{Op: "decmpfs_fork_chunk", Offset: chunkOff, Err: ErrCorrupt}
+			return nil, &ParseError{Op: "decmpfs_fork_chunk", Offset: chunkOff, Err: fmt.Errorf("%w: chunk %d: %w", ErrCorrupt, i, err)}
+		}
+		if len(chunk) != want {
+			return nil, &ParseError{Op: "decmpfs_fork_chunk", Offset: chunkOff,
+				Err: fmt.Errorf("%w: chunk %d decoded to %d bytes, want %d", ErrCorrupt, i, len(chunk), want)}
 		}
 		out = append(out, chunk...)
 	}

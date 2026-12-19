@@ -877,7 +877,7 @@ func packCatalogTree(tb testing.TB, entries []catalogEntry, nodeSize uint16, rec
 	// and a walk that checks the count against the leaves would then be
 	// testing the fixture rather than the volume.
 	binary.BigEndian.PutUint32(hdrRec[btHdrLeafRecords:btHdrLeafRecords+4], uint32(len(entries)))
-	nodes[headerNodeNum] = makeNode(nodeSize, btreeNodeTypeHead, [][]byte{hdrRec})
+	nodes[headerNodeNum] = headerNodeWithNodeMap(nodeSize, hdrRec, totalNodes, noFreeNode)
 
 	// Index root: one record per leaf, key = that leaf's true first key.
 	idxRecords := make([][]byte, 0, len(leaves))
@@ -891,10 +891,15 @@ func packCatalogTree(tb testing.TB, entries []catalogEntry, nodeSize uint16, rec
 		tb.Fatalf("fixture index node needs %d bytes for %d leaves, exceeds node size %d",
 			idxUsed, len(leaves), nodeSize)
 	}
+	// Heights as a real volume records them: the leaves 1, the index root one
+	// above, so that a node damaged into the wrong type contradicts its height.
+	const leafHeight, indexHeight = 1, 2
 	nodes[indexNodeNum] = makeNode(nodeSize, btreeNodeTypeIdx, idxRecords)
+	nodes[indexNodeNum][nodeHeight] = indexHeight
 
 	for i, l := range leaves {
 		node := makeNode(nodeSize, btreeNodeTypeLeaf, l.records)
+		node[nodeHeight] = leafHeight
 		if i+1 < len(leaves) {
 			setForwardLink(node, firstLeafNum+uint32(i)+1)
 		}

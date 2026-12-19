@@ -96,6 +96,10 @@ type Volume struct {
 	// ForkData the way it can on HFS+. Zero on HFS+ and HFSX.
 	hfsVBMStart uint16
 
+	// caseSensitive is whether an HFSX volume compares names case-sensitively,
+	// from its catalog B-tree header. False on HFS+ and classic HFS.
+	caseSensitive bool
+
 	// mu guards every field below it. The fields above are written once during
 	// Open and read-only thereafter, so they need no locking.
 	mu           sync.RWMutex
